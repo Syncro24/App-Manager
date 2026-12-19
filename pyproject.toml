@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "app-manager"
+version = "0.5.0"
+description = "Windows-style app and storage manager for Arch-based Linux: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space."
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.10"
+authors = [{ name = "ran" }]
+keywords = ["linux", "arch-linux", "pacman", "flatpak", "aur", "package-manager", "disk-management", "tkinter"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Software Distribution",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.urls]
+Homepage = "https://github.com/YOUR_USERNAME/app-manager"
+Issues = "https://github.com/YOUR_USERNAME/app-manager/issues"
+
+[project.scripts]
+app-manager = "app_manager:cli"
+
+[tool.setuptools]
+py-modules = ["app_manager"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

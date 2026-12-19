@@ -1,18 +1,22 @@
 # App Manager
 
-A small Windows-style "Apps & features" manager for Arch-based Linux desktops (written for Serpantinum, works on any desktop). See what's installed, remove what you don't need, find and install new apps safely, and keep an eye on your drives, all from one window.
+A Windows-style "Apps & features" manager for Arch-based Linux. See what's installed and remove what you don't need, find and install new apps with clear trust labels, install things you downloaded in a browser, and keep an eye on your drives, all from one window.
 
-It's a standalone Python/Tk program. It installs into `~/.local` and never touches your desktop shell's files, so shell updates and reinstalls can't remove it.
+It's a single-file Python/Tk program with no third-party dependencies. It installs into `~/.local`, so it never touches system files or your desktop shell's files.
+
+![App Manager, Storage tab](docs/screenshots/storage.png)
+
+*The Storage tab: reclaimable space, drive health and partition usage.*
+
+> **Status: beta (0.5.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
 
 ## Features
 
 ### Installed
-- Lists your apps: pacman packages that have a launcher entry, plus Flatpaks. Switch to **All packages** to see libraries too.
-- AppImages you installed through App Manager show up here too.
+- Lists your apps: pacman packages that have a launcher entry, Flatpaks, and AppImages installed through App Manager. Switch to **All packages** to see libraries too.
 - Search, sort by any column, multi-select, details pane (description, size, install date, what depends on it).
 - **Uninstall** shows a preview first, including the unneeded dependencies that will go with it. Packages are removed with `pacman -Rns`, so leftover config files go too.
-- Flatpak extras: optionally delete the app's data and remove unused runtimes.
-- Uninstalling an AppImage deletes the file and its launcher entry.
+- Flatpak extras: optionally delete the app's data and remove unused runtimes. Uninstalling an AppImage deletes the file and its launcher entry.
 - Core system and desktop packages are protected and can't be removed from here.
 
 ### Get apps
@@ -27,10 +31,9 @@ It's a standalone Python/Tk program. It installs into `~/.local` and never touch
   | Flathub | Flathub | Sandboxed |
   | AUR | AUR | votes, last updated, out of date / orphaned |
 
-- Exact name matches come first; official repos rank above Flathub, and Flathub above the AUR.
-- Already installed items show **Installed ✓**.
+- Exact name matches come first; official repos rank above Flathub, and Flathub above the AUR. Already installed items show **Installed ✓**.
 - **Install…** shows a preview: dependencies and download size for repo packages, the source for Flatpaks.
-- **AUR is off by default.** AUR packages are community-made scripts built on your PC. The Install button stays disabled until you've tapped **View PKGBUILD** and ticked "I looked at the script and I trust this package". Installs go through `paru` or `yay` in a terminal.
+- **The AUR is off by default.** AUR packages are community-made scripts built on your PC. The Install button stays disabled until you've looked at **View PKGBUILD** and ticked "I looked at the script and I trust this package". Installs go through `paru` or `yay` in a terminal.
 
 ### From file
 Install things you downloaded in a browser, with a safety check first. The tab lists installable files in your Downloads folder (or use **Choose a file…**), and you can also start it with `app-manager /path/to/file`.
@@ -49,7 +52,7 @@ AppImages aren't sandboxed, and many need `fuse2` to start (`sudo pacman -S fuse
 
 ### Storage
 - **Reclaimable space:** package cache (keeps the 2 newest versions of each), unused packages, system logs (trimmed to 200 MiB), Trash, unused Flatpak runtimes, and `~/.cache`. Each row has its own button. **Clean safe items** runs only the safe ones (package cache, logs, Trash, Flatpak runtimes); unused packages and `~/.cache` always need a review step.
-- **Drives:** every disk with a partition bar and used/total space. Internal disks have a **Check health** button (SMART: healthy/warning/failing, temperature, wear, power-on hours).
+- **Drives:** every disk with a color-coded partition layout and a usage bar per mounted partition in the matching color. Internal disks have a **Check health** button (SMART: healthy/warning/failing, temperature, wear, power-on hours).
 - **USB drives:** one compact card with **Eject**. Open the partition list for Open, Mount and Unmount.
 - **Open in Partition Manager** hands off to GNOME Disks, KDE Partition Manager or GParted for repartitioning and formatting. App Manager deliberately doesn't format or repartition disks itself.
 - Mounting, unmounting and ejecting only work on removable drives, and system mounts (`/`, `/boot`, `/home`, …) are refused.
@@ -58,7 +61,7 @@ AppImages aren't sandboxed, and many need `fuse2` to start (`sudo pacman -S fuse
 ## Requirements
 
 Required:
-- Python 3 and Tk: `sudo pacman -S tk`
+- Python 3.10+ and Tk: `sudo pacman -S tk`
 - `pacman` and/or `flatpak`
 
 Optional (the app tells you when one is missing):
@@ -69,25 +72,30 @@ Optional (the app tells you when one is missing):
 | `smartmontools` | Drive health checks |
 | `udisks2` | Mount, unmount, eject |
 | `pacman-contrib` | Package cache cleanup (`paccache`) |
+| `fuse2` | Running AppImages |
 | `gnome-disk-utility` or `partitionmanager` | The Partition Manager button |
 | A polkit agent | The password popup (otherwise a terminal opens) |
 
 ## Install
 
 ```bash
-python3 app-manager.py --install
+git clone https://github.com/YOUR_USERNAME/app-manager.git
+cd app-manager
+python3 app_manager.py --install
 ```
 
-This puts the program in `~/.local/share/app-manager/`, a command in `~/.local/bin/app-manager`, and a launcher entry in `~/.local/share/applications/`. Open it from your app launcher (search "App Manager") or run `app-manager`.
+This puts the program in `~/.local/share/app-manager/`, a command in `~/.local/bin/app-manager`, and a launcher entry in `~/.local/share/applications/`. Open it from your app launcher (search "App Manager") or run `app-manager`. Make sure `~/.local/bin` is on your `PATH` if you want the command in a terminal.
 
-To update, run `--install` again with the new file. Your settings are kept.
+To update, pull the repo and run `--install` again. Your settings are kept.
 
 ```bash
-python3 app-manager.py --uninstall   # removes the program, launcher and command
-python3 app-manager.py --version
+python3 app_manager.py --uninstall   # removes the program, launcher and command
+python3 app_manager.py --version
 ```
 
 Settings in `~/.config/app-manager/` are left alone on uninstall.
+
+Packagers: an Arch `PKGBUILD` is in `packaging/arch/`. It needs a tagged release before it can go on the AUR.
 
 ## Keyboard shortcuts
 
@@ -113,25 +121,31 @@ Your choice is remembered. AUR builds always run in a terminal, because they nee
 
 ## Protected packages
 
-These can't be removed from the app: `base`, `pacman`, `glibc`, `systemd`, `bash`, `coreutils`, `sudo`, `polkit`, `quickshell`, `hyprland`, `niri`, `sway`, `mangowc`, `mango`, `sddm`, `greetd`, `python`, `tk`, `networkmanager`, `pipewire`, `wireplumber`, `mesa`, `xorg-xwayland`, `flatpak`, `linux`, anything starting with `linux-` or `serpantinum`. The check also covers dependencies that would be removed along with your selection. Use a terminal if you really mean it.
+These can't be removed from the app: `base`, `pacman`, `glibc`, `systemd`, `bash`, `coreutils`, `sudo`, `polkit`, `quickshell`, `hyprland`, `niri`, `sway`, `mangowc`, `mango`, `sddm`, `greetd`, `python`, `tk`, `networkmanager`, `pipewire`, `wireplumber`, `mesa`, `xorg-xwayland`, `flatpak`, `linux` and anything starting with `linux-`. The check also covers dependencies that would be removed along with your selection. Use a terminal if you really mean it.
+
+To protect more packages (for example your desktop shell), add patterns to `~/.config/app-manager/config.json`:
+
+```json
+{ "protected_extra": ["my-shell*", "my-launcher"] }
+```
 
 ## Files
 
 | Path | What it is |
 | --- | --- |
-| `~/.local/share/app-manager/app-manager.py` | The program |
+| `~/.local/share/app-manager/app-manager.py` | The installed program |
 | `~/.local/bin/app-manager` | Command wrapper |
 | `~/.local/share/applications/app-manager.desktop` | Launcher entry |
+| `~/.config/app-manager/config.json` | Settings (`use_pkexec`, `include_aur`, `protected_extra`) |
 | `~/Applications/` | AppImages installed through App Manager |
 | `~/.local/share/applications/appimage-*.desktop` | Launcher entries for those AppImages |
-| `~/.config/app-manager/config.json` | Settings (`use_pkexec`, `include_aur`) |
 
 ## Troubleshooting
 
 - **"Tkinter is missing"**: `sudo pacman -S tk`
 - **The password popup never appears**: no polkit agent is running. Untick "Ask for my password in a popup" in the dialog so it opens a terminal instead.
 - **Install fails with 404 errors**: your package list is out of date. Run `sudo pacman -Syu`, then try again.
-- **"No AUR helper found"**: `sudo pacman -S paru` (on CachyOS), or install `yay`.
+- **"No AUR helper found"**: install `paru` or `yay`.
 - **Health check says no SMART data**: reading SMART needs root (use the popup or `sudo smartctl -a /dev/nvme0n1`), and many USB sticks don't support it.
 - **Package cache row says "needs pacman-contrib"**: `sudo pacman -S pacman-contrib`
 - **An AppImage won't start**: install `fuse2` (`sudo pacman -S fuse2`).
@@ -145,3 +159,29 @@ These can't be removed from the app: `base`, `pacman`, `glibc`, `systemd`, `bash
 - AppImages don't get their own icon or menu entries, and App Manager only tracks AppImages it installed itself.
 - Source archives (`.tar.gz`, `.zip`) and `.sh` installers are not handled.
 - Flatpak runtime cleanup can't show its size before running.
+
+## Disclaimer
+
+App Manager removes packages, deletes files and runs administrator commands on your system. It shows a preview and asks for confirmation first, and it refuses to remove core system packages, but those safeguards aren't a guarantee. Back up anything you can't afford to lose. As the license says, the software is provided as is, without warranty, and the author isn't liable for any loss or damage from using it (see sections 15 and 16 of the [LICENSE](LICENSE)).
+
+## Reporting bugs
+
+Open an issue and fill in the template: it asks for your distro, desktop, version and the terminal output of running `app-manager`. A screenshot helps for visual problems.
+
+## Development
+
+```bash
+pip install pytest pyflakes
+python -m pyflakes app_manager.py tests
+python -m pytest
+```
+
+The tests use canned output instead of real `pacman`, `flatpak` or disks, and a fake Tk, so they run anywhere without a display. CI runs them on every push.
+
+Contributions are welcome and are licensed under the same terms as the project (GPL-3.0-or-later). If you add a feature, please add a test that covers the command it builds, and keep anything that deletes data behind a preview and a confirmation.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE). Copyright (C) 2026 ran.
+
+In plain words: you're free to use, study, change and share App Manager. If you share it (modified or not, free or paid), you must keep the copyright notice and give the people you share it with the full source under the same license.

@@ -1,0 +1,316 @@
+import json
+import os
+import re
+from pathlib import Path
+
+from conftest import Result
+
+QI = """Name            : firefox
+Version         : 130.0-1
+Description     : Fast, Private & Safe Web Browser
+Optional Deps   : ffmpeg: video
+                  pulse: audio
+Required By     : None
+Installed Size  : 255.64 MiB
+Install Date    : Sun 03 Nov 2024 10:20:30 AM PST
+Install Reason  : Explicitly installed
+
+Name            : zlib
+Version         : 1:1.3-2
+Required By     : python  firefox
+Installed Size  : 330.00 KiB
+Install Date    : Sun Nov  3 10:20:30 2024
+Install Reason  : Installed as a dependency for another package
+"""
+
+
+def test_version_matches_pyproject(am):
+    root = Path(am.__file__).parent
+    text = (root / "pyproject.toml").read_text()
+    assert re.search(rf'^version = "{re.escape(am.VERSION)}"', text, re.M)
+
+
+def test_parse_pacman_qi_dates_and_sizes(am):
+    pk = am.parse_pacman_qi(QI)
+    assert [p["Name"] for p in pk] == ["firefox", "zlib"]
+    assert pk[0]["Optional Deps"] == "ffmpeg: video pulse: audio"
+    assert am.parse_date(pk[0]["Install Date"]) == "2024-11-03"
+    assert am.parse_date(pk[1]["Install Date"]) == "2024-11-03"
+    assert am.parse_size("255.64 MiB") == int(255.64 * 1024 ** 2)
+    assert am.parse_size("1.2\xa0GB") == 1_200_000_000
+    assert am.human(330 * 1024) == "330.0 KiB"
+
+
+def test_load_all_filters_hidden_launchers(am, monkeypatch, tmp_path):
+    shown = tmp_path / "a.desktop"
+    shown.write_text("[Desktop Entry]\nType=Application\nName=Firefox\nName[de]=X\n")
+    hidden = tmp_path / "b.desktop"
+    hidden.write_text("[Desktop Entry]\nType=Application\nName=Helper\nNoDisplay=true\n")
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["pacman", "-Qo"]:
+            return Result(f"{shown} is owned by firefox 1-1\n{hidden} is owned by zlib 1-1\n")
+        if cmd[:2] == ["pacman", "-Qi"]:
+            return Result(QI)
+        if cmd[0] == "flatpak":
+            return Result("Application ID\tName\norg.x.App\tX App\t1.0\t1.2\xa0GB\tuser\tA thing\n")
+        return Result("", 1)
+
+    monkeypatch.setattr(am, "run", fake_run)
+    monkeypatch.setattr(am.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(am.glob, "glob", lambda pattern: [str(shown), str(hidden)])
+    monkeypatch.setattr(am, "DESKTOP_DIR", tmp_path / "none")
+    rows = {r["id"]: r for r in am.load_all()}
+    assert rows["firefox"]["is_app"] and rows["firefox"]["name"] == "Firefox"
+    assert not rows["zlib"]["is_app"]
+    assert rows["org.x.App"]["size"] == 1_200_000_000 and rows["org.x.App"]["installation"] == "user"
+
+
+def test_protected_packages(am, monkeypatch):
+    monkeypatch.setattr(am, "load_config", lambda: {"protected_extra": ["myshell*", 5]})
+    for name in ("linux", "linux-cachyos", "pacman", "quickshell", "myshell-core"):
+        assert am.is_protected(name), name
+    for name in ("firefox", "vlc", "linuxqq"):
+        assert not am.is_protected(name), name
+
+
+SS = """extra/spotify-launcher 0.6.1-1 [installed]
+    Client for Spotify's apt repository in Rust
+extra/spotifyd 0.3.5-2
+    An open source Spotify client
+cachyos-v3/foo 1.0-1 (grp)  [installed: 0.9-1]
+    A foo
+    that wraps
+chaotic-aur/spotify-bin 1:1.2-1
+    Third party build
+"""
+
+
+def test_search_parsing_and_ranking(am, monkeypatch):
+    repo = am.parse_pacman_ss(SS)
+    assert [r["name"] for r in repo] == ["spotify-launcher", "spotifyd", "foo", "spotify-bin"]
+    assert [r["installed"] for r in repo] == [True, False, True, False]
+    assert repo[2]["desc"] == "A foo that wraps"
+    assert [am.repo_kind(r["repo"]) for r in repo] == ["official", "official", "distro", "third"]
+    assert am.search_terms("spotify  c++ ; rm") == ["spotify", "c++", "rm"]
+
+    monkeypatch.setattr(am.shutil, "which", lambda name: "/usr/bin/" + name)
+    flat = "com.spotify.Client\tSpotify\tMusic\t1.2.52\tflathub\nbad line\ncom.x.Other\tOther\td\t1\tfedora,flathub\n"
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: Result(flat))
+    fp = am.search_flathub(["spotify"])
+    assert [f["remote"] for f in fp] == ["flathub", "fedora"]
+
+    now = 1_800_000_000
+    payload = {"type": "search", "results": [
+        {"Name": "spotify", "PackageBase": "spotify", "Description": "Music", "Version": "1:1.2-1",
+         "NumVotes": 1204, "LastModified": now - 3 * 86400, "OutOfDate": None, "Maintainer": "bob"},
+        {"Name": "spotify-adblock", "Description": "Adblock for Spotify", "Version": "1",
+         "NumVotes": 38, "LastModified": now - 400 * 86400, "OutOfDate": 1, "Maintainer": None},
+        {"Name": "unrelated", "Description": "nothing", "Version": "1", "NumVotes": 1,
+         "LastModified": now}]}
+
+    class Resp:
+        def read(self):
+            return json.dumps(payload).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    monkeypatch.setattr(am.urllib.request, "urlopen", lambda req, timeout=0: Resp())
+    aur = am.search_aur(["spotify"])
+    assert [a["Name"] for a in aur] == ["spotify", "spotify-adblock"]
+
+    res = am.build_results("spotify", repo, fp, aur, {"spotify-launcher"}, now=now)
+    by = {r["id"]: r for r in res}
+    exact = [r for r in res if r["name"].lower() == "spotify"]
+    assert [r["source"] for r in exact] == ["flatpak", "aur"]          # same score: Flathub before AUR
+    assert res[0] is exact[0]
+    assert by["spotify-adblock"]["stale"] and "Out of date" in by["spotify-adblock"]["trust"]
+    assert "orphaned" in by["spotify-adblock"]["trust"]
+    assert by["spotify"]["trust"].startswith("★ 1,204") and "3 days ago" in by["spotify"]["trust"]
+    assert by["spotify-launcher"]["installed"] and by["foo"]["installed"]
+    assert by["spotify-bin"]["trust"] == "Third-party repo"
+
+
+def test_relative_time(am):
+    now = 1_800_000_000
+    assert am.rel_time(now - 3 * 86400, now) == "3 days ago"
+    assert am.rel_time(now - 2 * 31557600 - 10, now) == "2 years ago"
+    assert am.rel_time(now - 30, now) == "just now"
+
+
+def test_preview_repo_install(am, monkeypatch):
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: Result("firefox\t130.0-1\t70000000\ngtk3\t3.24-1\t5000000\n"))
+    ok, entries, err = am.preview_repo_install(["firefox"])
+    assert ok and entries == [("firefox", "130.0-1", 70_000_000), ("gtk3", "3.24-1", 5_000_000)]
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: Result("", 1, "target not found"))
+    assert am.preview_repo_install(["nope"]) == (False, [], "target not found")
+
+
+LSBLK = {"blockdevices": [
+    {"name": "nvme0n1", "path": "/dev/nvme0n1", "model": "Samsung SSD  ", "size": 512110190592,
+     "type": "disk", "mountpoints": [None], "rm": False, "rota": False, "tran": "nvme",
+     "children": [
+         {"name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "size": 1073741824, "type": "part",
+          "fstype": "vfat", "label": "EFI", "mountpoints": ["/boot"], "fsused": "131072000",
+          "fssize": "1070000000"},
+         {"name": "nvme0n1p2", "path": "/dev/nvme0n1p2", "size": 494000000000, "type": "part",
+          "fstype": "btrfs", "mountpoints": ["/", "/home"], "fsused": 47500000000,
+          "fssize": 494000000000},
+         {"name": "nvme0n1p3", "path": "/dev/nvme0n1p3", "size": 8589934592, "type": "part",
+          "fstype": "swap", "mountpoints": ["[SWAP]"], "fsused": None, "fssize": None}]},
+    {"name": "sdb", "path": "/dev/sdb", "model": "Ultra", "size": 32000000000, "type": "disk",
+     "rm": "1", "rota": "1", "tran": "usb", "mountpoints": [None],
+     "children": [{"name": "sdb1", "path": "/dev/sdb1", "size": 31900000000, "type": "part",
+                   "fstype": "exfat", "label": "USB", "mountpoints": ["/run/media/me/USB"],
+                   "fsused": 12000000000, "fssize": 31000000000}]},
+    {"name": "sdc", "path": "/dev/sdc", "model": None, "size": 16000000000, "type": "disk",
+     "fstype": "vfat", "mountpoints": [None], "rm": True, "tran": "usb"},
+    {"name": "loop0", "type": "loop", "size": 1}, {"name": "zram0", "type": "disk", "size": 1}]}
+
+
+def test_lsblk_drives_and_usage(am):
+    nvme, usb, bare = am.parse_lsblk(LSBLK)
+    assert (nvme["kind"], nvme["removable"], nvme["model"]) == ("NVMe", False, "Samsung SSD")
+    assert (usb["kind"], usb["removable"]) == ("USB", True)
+    assert bare["model"] == "sdc" and bare["partitions"][0]["fstype"] == "vfat"   # no partition table
+    assert am.drive_usage(nvme) == (131072000 + 47500000000, 1070000000 + 494000000000)
+    assert am.drive_usage(usb) == (12000000000, 31000000000)
+    colors = am.part_colors(nvme)
+    assert len(set(colors.values())) == 3
+    many = {"partitions": [{"path": f"/dev/x{i}"} for i in range(8)]}
+    assert am.part_colors(many)["/dev/x6"] == am.PART_COLORS[0]               # palette wraps
+    for mount in ("/", "/boot/efi", "[SWAP]", "/home"):
+        assert am.is_system_mount(mount)
+    assert not am.is_system_mount("/run/media/me/USB")
+
+
+def test_smart_and_health(am):
+    nvme = {"smart_status": {"passed": True}, "temperature": {"current": 38},
+            "nvme_smart_health_information_log": {"percentage_used": 4, "power_on_hours": 1284}}
+    h = am.parse_smart(json.dumps(nvme))
+    assert am.health_verdict(h) == ("Healthy", "ok")
+    assert am.health_chip(h)[0] == "Healthy · 38 °C · 4% worn · 1,284 h"
+    ata = {"smart_status": {"passed": True},
+           "ata_smart_attributes": {"table": [{"id": 5, "raw": {"value": 12}}]}}
+    assert am.health_verdict(am.parse_smart(json.dumps(ata))) == ("Warning", "warn")
+    assert am.health_verdict(am.parse_smart('{"smart_status": {"passed": false}}')) == ("Failing", "bad")
+    assert am.parse_smart("garbage") is None and am.parse_smart("{}") is None
+    assert am.health_verdict(None) == ("Unknown", "soft")
+
+
+def test_reclaimable_scan(am, monkeypatch):
+    assert am.parse_paccache("finished dry run: 12 candidates (disk space saved: 3.21 GiB)") == int(3.21 * 1024 ** 3)
+    assert am.parse_paccache("no candidate packages found for pruning") == 0
+    assert am.parse_journal_usage("Archived and active journals take up 1.1G in the file system.") == int(1.1 * 1024 ** 3)
+    assert am.parse_journal_usage("nothing") == 0
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "paccache":
+            return Result("finished dry run: 3 candidates (disk space saved: 3.0 GiB)")
+        if cmd[:2] == ["pacman", "-Qdtq"]:
+            return Result("liba\nlibb\n")
+        if cmd[:2] == ["pacman", "-Qi"]:
+            return Result("Name : liba\nInstalled Size : 300.00 MiB\n\nName : libb\nInstalled Size : 100.00 MiB\n")
+        if cmd[0] == "journalctl":
+            return Result("Archived and active journals take up 1.0G in the file system.")
+        if cmd[0] == "du":
+            return Result("1048576\t" + cmd[-1])
+        return Result("", 1)
+
+    monkeypatch.setattr(am, "run", fake_run)
+    monkeypatch.setattr(am.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(am.shutil, "which", lambda name: "/usr/bin/" + name)
+    by = {i["id"]: i for i in am.scan_reclaimable()}
+    assert by["pkgcache"]["size"] == 3 * 1024 ** 3 and by["orphans"]["size"] == 400 * 1024 ** 2
+    assert by["journal"]["size"] == 1024 ** 3 - am.JOURNAL_KEEP
+    assert by["trash"]["size"] == 1048576 and by["flatpak"]["size"] is None
+    assert by["appcache"]["action"] == "Review" and not by["appcache"]["safe"]
+    monkeypatch.setattr(am.shutil, "which", lambda name: None if name == "paccache" else "/usr/bin/" + name)
+    missing = {i["id"]: i for i in am.scan_reclaimable()}
+    assert missing["pkgcache"]["available"] is False and missing["pkgcache"]["note"]
+
+
+def test_file_classification_and_names(am):
+    kinds = [am.classify_file(n) for n in (
+        "a.AppImage", "x.pkg.tar.zst", "x.pkg.tar.zst.sig", "r.flatpakref", "b.flatpak",
+        "d.deb", "r.rpm", "s.EXE", "n.txt")]
+    assert kinds == ["appimage", "pacman", "other", "flatpakref", "flatpak", "deb", "rpm",
+                     "windows", "other"]
+    g = am.guess_app_name
+    assert g("Obsidian-1.7.7.AppImage") == "Obsidian"
+    assert g("firefox-130.0-1-x86_64.pkg.tar.zst") == "firefox"
+    assert g("google-chrome-stable_current_amd64.deb") == "google-chrome-stable"
+    assert g("7zip.deb") == "7zip" and g("Foo_Bar_v2.rpm") == "Foo-Bar"
+
+
+def test_downloads_and_appimage_install(am, tmp_path, monkeypatch):
+    monkeypatch.setattr(am.shutil, "which", lambda name: None)
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    (dl / "Obsidian-1.7.7.AppImage").write_bytes(b"\x7fELF" + b"0" * 100)
+    (dl / "junk.txt").write_text("x")
+    (dl / "d-1.0.deb").write_bytes(b"x")
+    names = sorted(r["name"] for r in am.scan_downloads(dl))
+    assert names == ["Obsidian-1.7.7.AppImage", "d-1.0.deb"]
+    assert am.sha256_of(str(dl / "junk.txt")) == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+    assert am.file_origin(str(dl / "junk.txt")) == ""
+
+    apps, desk = tmp_path / "apps", tmp_path / "desk"
+    dest, entry = am.install_appimage(dl / "Obsidian-1.7.7.AppImage", apps, desk)
+    assert dest.exists() and os.access(dest, os.X_OK) and not (dl / "Obsidian-1.7.7.AppImage").exists()
+    text = entry.read_text()
+    assert "Name=Obsidian" in text and f'Exec="{dest}" %U' in text and f"X-AppManager-AppImage={dest}" in text
+    assert am.read_appimage_entry(entry) == {"name": "Obsidian", "path": str(dest)}
+    rows = am.load_appimages(desk)
+    assert len(rows) == 1 and rows[0]["source"] == "appimage" and rows[0]["desktop"] == str(entry)
+
+    (dl / "Obsidian-2.0.AppImage").write_bytes(b"\x7fELF")
+    for bad in ("Obsidian-2.0.AppImage", "missing.AppImage"):
+        try:
+            am.install_appimage(dl / bad, apps, desk)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("should have refused " + bad)
+    (desk / "appimage-other.desktop").write_text("[Desktop Entry]\nName=Not ours\n")
+    assert len(am.load_appimages(desk)) == 1               # entries without our marker are ignored
+
+
+def test_inspect_file(am, tmp_path, monkeypatch):
+    pkg = tmp_path / "p-1-1-x86_64.pkg.tar.zst"
+    pkg.write_bytes(b"x")
+    qip = "Name : foo\nVersion : 1.0-1\nDescription : A foo\nInstalled Size : 1.00 MiB\nPackager : Bob\nInstall Script : Yes\n"
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: Result(qip))
+    text = " | ".join(t for t, _ in am.inspect_file(str(pkg), "pacman"))
+    assert "Package: foo 1.0-1" in text and "runs a script as root" in text
+    assert "No signature file" in text and "SHA-256:" in text and "source unknown" in text
+    (tmp_path / (pkg.name + ".sig")).write_bytes(b"s")
+    assert "(.sig) is next to it" in " | ".join(t for t, _ in am.inspect_file(str(pkg), "pacman"))
+
+    ref = tmp_path / "x.flatpakref"
+    ref.write_text("[Flatpak Ref]\nTitle=Foo App\nName=org.foo.App\nBranch=stable\nUrl=https://dl.foo.org/repo/\n")
+    assert "Foo App (org.foo.App)" in am.inspect_file(str(ref), "flatpakref")[0][0]
+    junk = tmp_path / "junk.txt"
+    junk.write_text("x")
+    assert any("valid .flatpakref" in t for t, _ in am.inspect_file(str(junk), "flatpakref"))
+    assert any("real AppImage" in t for t, _ in am.inspect_file(str(junk), "appimage"))
+    deb = tmp_path / "d-1.0.deb"
+    deb.write_bytes(b"x")
+    assert any("Look for a Flathub" in t for t, _ in am.inspect_file(str(deb), "deb"))
+    assert any("Wine" in t for t, _ in am.inspect_file(str(junk), "windows"))
+
+
+def test_self_install_and_uninstall(am, tmp_path, monkeypatch):
+    monkeypatch.setattr(am, "INSTALL_DIR", tmp_path / "share/app-manager")
+    monkeypatch.setattr(am, "BIN_PATH", tmp_path / "bin/app-manager")
+    monkeypatch.setattr(am, "DESKTOP_PATH", tmp_path / "apps/app-manager.desktop")
+    monkeypatch.setattr(am.shutil, "which", lambda name: None)
+    am.install_self()
+    assert (am.INSTALL_DIR / "app-manager.py").exists()
+    assert os.access(am.BIN_PATH, os.X_OK) and "Exec=" in am.DESKTOP_PATH.read_text()
+    am.uninstall_self()
+    assert not am.BIN_PATH.exists() and not am.DESKTOP_PATH.exists() and not am.INSTALL_DIR.exists()

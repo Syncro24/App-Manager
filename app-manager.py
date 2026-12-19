@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ran
+# This program is free software: you can redistribute it and/or modify it under the terms of
+# the GNU General Public License as published by the Free Software Foundation, either
+# version 3 of the License, or (at your option) any later version. See the LICENSE file.
 """
 App Manager - a small "Apps & features" style manager for Linux desktops.
 
@@ -13,9 +18,9 @@ App Manager - a small "Apps & features" style manager for Linux desktops.
 It is a standalone program. It installs into ~/.local and does not touch any
 desktop-shell files, so shell updates / reinstalls cannot wipe it.
 
-    python3 app-manager.py --install      install launcher entry + command
-    python3 app-manager.py --uninstall    remove them again
-    python3 app-manager.py                just run it
+    python3 app_manager.py --install      install launcher entry + command
+    python3 app_manager.py --uninstall    remove them again
+    python3 app_manager.py                just run it
 
 Needs: python3 + tk   (Arch: sudo pacman -S tk)
 AUR installs additionally need an AUR helper (paru or yay).
@@ -47,7 +52,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "App Manager"
-VERSION = "1.5"
+VERSION = "0.5.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "app-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -63,7 +68,7 @@ PROTECTED_EXACT = {
     "python", "tk", "networkmanager", "pipewire", "wireplumber", "mesa", "xorg-xwayland",
     "flatpak",
 }
-PROTECTED_GLOBS = ("linux", "linux-*", "serpantinum*")
+PROTECTED_GLOBS = ("linux", "linux-*")
 
 # Repos run by Arch itself, and by well-known derivatives. Anything else is "third-party".
 OFFICIAL_REPOS = {"core", "extra", "multilib", "core-testing", "extra-testing",
@@ -99,7 +104,10 @@ def run(cmd, **kw):
 
 
 def is_protected(pkg: str) -> bool:
-    return pkg in PROTECTED_EXACT or any(fnmatch.fnmatch(pkg, g) for g in PROTECTED_GLOBS)
+    """Built-in protected packages plus any patterns in config.json ("protected_extra")."""
+    extra = load_config().get("protected_extra", [])
+    globs = PROTECTED_GLOBS + tuple(g for g in extra if isinstance(g, str))
+    return pkg in PROTECTED_EXACT or any(fnmatch.fnmatch(pkg, g) for g in globs)
 
 
 def human(n: float) -> str:
@@ -2641,5 +2649,10 @@ def main(argv: list[str]) -> int:
     return 0
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    """Console-script entry point (used by pip/pipx)."""
     sys.exit(main(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    cli()

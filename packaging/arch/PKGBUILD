@@ -1,0 +1,26 @@
+# Maintainer: YOUR NAME <you@example.com>
+pkgname=app-manager
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Windows-style app and storage manager: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space"
+arch=('any')
+url="https://github.com/YOUR_USERNAME/app-manager"
+license=('GPL-3.0-or-later')
+depends=('python' 'tk')
+optdepends=('flatpak: Flatpak apps and Flathub search'
+            'paru: installing from the AUR'
+            'smartmontools: drive health checks'
+            'udisks2: mount, unmount and eject USB drives'
+            'pacman-contrib: package cache cleanup'
+            'polkit: password popup for admin tasks'
+            'gnome-disk-utility: partition editing from the Storage tab'
+            'fuse2: running AppImages')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')  # replace with the real checksum: run `updpkgsums`
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 app_manager.py "$pkgdir/usr/bin/app-manager"
+  install -Dm644 packaging/app-manager.desktop "$pkgdir/usr/share/applications/app-manager.desktop"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
