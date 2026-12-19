@@ -1,10 +1,10 @@
-# Maintainer: YOUR NAME <you@example.com>
+# Maintainer: Ran <https://github.com/Syncro24>
 pkgname=app-manager
 pkgver=0.5.0
 pkgrel=1
 pkgdesc="Windows-style app and storage manager: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space"
 arch=('any')
-url="https://github.com/YOUR_USERNAME/app-manager"
+url="https://github.com/Syncro24/app-manager"
 license=('GPL-3.0-or-later')
 depends=('python' 'tk')
 optdepends=('flatpak: Flatpak apps and Flathub search'
