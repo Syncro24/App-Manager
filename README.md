@@ -1,10 +1,10 @@
-# App Manager
+# ark
 
 A Windows-style "Apps & features" manager for Arch-based Linux. See what's installed and remove what you don't need, find and install new apps with clear trust labels, install things you downloaded in a browser, and keep an eye on your drives, all from one window.
 
 It's a single-file Python/Tk program with no third-party dependencies. It installs into `~/.local`, so it never touches system files or your desktop shell's files.
 
-![App Manager, Storage tab](docs/screenshots/storage.png)
+![ark, Storage tab](docs/screenshots/storage.png)
 
 *The Storage tab: reclaimable space, drive health and partition usage.*
 
@@ -13,7 +13,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 ## Features
 
 ### Installed
-- Lists your apps: pacman packages that have a launcher entry, Flatpaks, and AppImages installed through App Manager. Switch to **All packages** to see libraries too.
+- Lists your apps: pacman packages that have a launcher entry, Flatpaks, and AppImages installed through ark. Switch to **All packages** to see libraries too.
 - **Category chips** (Internet, Media, Games, Graphics, Office, Development, Education & Science, System & Utilities, Other) with a count on each, taken from the app's own launcher info.
 - Search, sort by any column, multi-select, details pane (description, size, install date, what depends on it).
 - **Launch** starts the selected app (also Enter on the list), which is handy right after installing something.
@@ -35,10 +35,10 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 - Exact name matches come first; official repos rank above Flathub, and Flathub above the AUR. Already installed items show **Installed ✓**.
 - **Install…** shows a preview: dependencies and download size for repo packages, the source for Flatpaks.
-- **The AUR is off by default.** AUR packages are community-made scripts built on your PC. The Install button stays disabled until you've looked at **View PKGBUILD** and ticked "I looked at the script and I trust this package". Installs go through `paru` or `yay`, running inside App Manager (it skips their built-in PKGBUILD pager, since you already reviewed the script here, but still asks you before installing).
+- **The AUR is off by default.** AUR packages are community-made scripts built on your PC. The Install button stays disabled until you've looked at **View PKGBUILD** and ticked "I looked at the script and I trust this package". Installs go through `paru` or `yay`, running inside ark (it skips their built-in PKGBUILD pager, since you already reviewed the script here, but still asks you before installing).
 
 ### From file
-Install things you downloaded in a browser, with a safety check first. The tab lists installable files in your Downloads folder (or use **Choose a file…**), and you can also start it with `app-manager /path/to/file`.
+Install things you downloaded in a browser, with a safety check first. The tab lists installable files in your Downloads folder (or use **Choose a file…**), and you can also start it with `ark-manager /path/to/file`.
 
 | File | What happens |
 | --- | --- |
@@ -50,13 +50,13 @@ Install things you downloaded in a browser, with a safety check first. The tab l
 
 For every file you also see its SHA-256 (to compare with the one on the download page) and, if your browser recorded it, the URL it came from. You must tick "I trust where this file came from" before anything installs.
 
-AppImages aren't sandboxed, and many need `fuse2` to start (`sudo pacman -S fuse2`). App Manager doesn't import an AppImage's own icon or menu info; the launcher entry uses a generic icon.
+AppImages aren't sandboxed, and many need `fuse2` to start (`sudo pacman -S fuse2`). ark doesn't import an AppImage's own icon or menu info; the launcher entry uses a generic icon.
 
 ### Storage
 - **Reclaimable space:** package cache (keeps the 2 newest versions of each), unused packages, system logs (trimmed to 200 MiB), Trash, unused Flatpak runtimes, and `~/.cache`. Each row has its own button. **Clean safe items** runs only the safe ones (package cache, logs, Trash, Flatpak runtimes); unused packages and `~/.cache` always need a review step.
 - **Drives:** every disk with a color-coded partition layout and a usage bar per mounted partition in the matching color. Internal disks have a **Check health** button (SMART: healthy/warning/failing, temperature, wear, power-on hours).
 - **USB drives:** one compact card with **Eject**. Open the partition list for Open, Mount and Unmount.
-- **Open in Partition Manager** hands off to GNOME Disks, KDE Partition Manager or GParted for repartitioning and formatting. App Manager deliberately doesn't format or repartition disks itself.
+- **Open in Partition Manager** hands off to GNOME Disks, KDE Partition Manager or GParted for repartitioning and formatting. ark deliberately doesn't format or repartition disks itself.
 - Mounting, unmounting and ejecting only work on removable drives, and system mounts (`/`, `/boot`, `/home`, …) are refused.
 - A small disk-usage bar for your main disk is always visible at the bottom of the sidebar.
 
@@ -82,20 +82,20 @@ Optional (the app tells you when one is missing):
 
 ```bash
 git clone https://github.com/Syncro24/ark.git
-cd app-manager
-python3 app_manager.py --install
+cd ark
+python3 ark.py --install
 ```
 
-This puts the program in `~/.local/share/app-manager/`, a command in `~/.local/bin/app-manager`, and a launcher entry in `~/.local/share/applications/`. Open it from your app launcher (search "App Manager") or run `app-manager`. Make sure `~/.local/bin` is on your `PATH` if you want the command in a terminal.
+This puts the program in `~/.local/share/ark-manager/`, a command in `~/.local/bin/ark-manager`, and a launcher entry in `~/.local/share/applications/`. Open it from your app launcher (search "ark") or run `ark-manager`. Make sure `~/.local/bin` is on your `PATH` if you want the command in a terminal.
 
 To update, pull the repo and run `--install` again. Your settings are kept.
 
 ```bash
-python3 app_manager.py --uninstall   # removes the program, launcher and command
-python3 app_manager.py --version
+python3 ark.py --uninstall   # removes the program, launcher and command
+python3 ark.py --version
 ```
 
-Settings in `~/.config/app-manager/` are left alone on uninstall.
+Settings in `~/.config/ark-manager/` are left alone on uninstall.
 
 Packagers: an Arch `PKGBUILD` is in `packaging/arch/`. It needs a tagged release before it can go on the AUR.
 
@@ -115,7 +115,7 @@ Packagers: an Arch `PKGBUILD` is in `packaging/arch/`. It needs a tagged release
 
 ## How admin rights work
 
-Removing and installing packages needs root. Your system's password popup (polkit) asks for it; App Manager never takes your password itself. AUR builds may show the popup more than once.
+Removing and installing packages needs root. Your system's password popup (polkit) asks for it; ark never takes your password itself. AUR builds may show the popup more than once.
 
 ### If the password popup doesn't appear
 
@@ -133,7 +133,7 @@ Progress is read from pacman's and Flatpak's own output. If a future version cha
 
 These can't be removed from the app: `base`, `pacman`, `glibc`, `systemd`, `bash`, `coreutils`, `sudo`, `polkit`, `quickshell`, `hyprland`, `niri`, `sway`, `mangowc`, `mango`, `sddm`, `greetd`, `python`, `tk`, `networkmanager`, `pipewire`, `wireplumber`, `mesa`, `xorg-xwayland`, `flatpak`, `linux` and anything starting with `linux-`. The check also covers dependencies that would be removed along with your selection. Use a terminal if you really mean it.
 
-To protect more packages (for example your desktop shell), add patterns to `~/.config/app-manager/config.json`:
+To protect more packages (for example your desktop shell), add patterns to `~/.config/ark-manager/config.json`:
 
 ```json
 { "protected_extra": ["my-shell*", "my-launcher"] }
@@ -143,16 +143,16 @@ To protect more packages (for example your desktop shell), add patterns to `~/.c
 
 | Path | What it is |
 | --- | --- |
-| `~/.local/share/app-manager/app-manager.py` | The installed program |
-| `~/.local/bin/app-manager` | Command wrapper |
-| `~/.local/share/applications/app-manager.desktop` | Launcher entry |
-| `~/.config/app-manager/config.json` | Settings (`include_aur`, `protected_extra`, `hide_flatpak_banner`) |
-| `~/Applications/` | AppImages installed through App Manager |
+| `~/.local/share/ark-manager/ark.py` | The installed program |
+| `~/.local/bin/ark-manager` | Command wrapper |
+| `~/.local/share/applications/ark-manager.desktop` | Launcher entry |
+| `~/.config/ark-manager/config.json` | Settings (`include_aur`, `protected_extra`, `hide_flatpak_banner`) |
+| `~/Applications/` | AppImages installed through ark |
 | `~/.local/share/applications/appimage-*.desktop` | Launcher entries for those AppImages |
 
 ## Troubleshooting
 
-- **Search or another screen seems stuck**: check `~/.cache/app-manager/error.log`, or run `app-manager` from a terminal, and include the output in a bug report.
+- **Search or another screen seems stuck**: check `~/.cache/ark-manager/error.log`, or run `ark-manager` from a terminal, and include the output in a bug report.
 - **"Tkinter is missing"**: `sudo pacman -S tk`
 - **The password popup never appears**: see "If the password popup doesn't appear" above.
 - **Install fails with 404 errors**: your package list is out of date. Run `sudo pacman -Syu`, then try again.
@@ -160,7 +160,7 @@ To protect more packages (for example your desktop shell), add patterns to `~/.c
 - **Health check says no SMART data**: reading SMART needs root (use the popup or `sudo smartctl -a /dev/nvme0n1`), and many USB sticks don't support it.
 - **Package cache row says "needs pacman-contrib"**: `sudo pacman -S pacman-contrib`
 - **An AppImage won't start**: install `fuse2` (`sudo pacman -S fuse2`).
-- **A Flatpak app is installed but missing from my launcher**: Flatpak puts launcher entries in its own folders (`~/.local/share/flatpak/exports/share` and `/var/lib/flatpak/exports/share`). Your session only knows about them if they're in `XDG_DATA_DIRS`, and that is set when you log in. If Flatpak was installed or set up after you logged in, log out and back in once. Check with `echo $XDG_DATA_DIRS | tr ':' '\n' | grep flatpak`. App Manager shows a yellow notice when it detects this, and **Launch** works in the meantime.
+- **A Flatpak app is installed but missing from my launcher**: Flatpak puts launcher entries in its own folders (`~/.local/share/flatpak/exports/share` and `/var/lib/flatpak/exports/share`). Your session only knows about them if they're in `XDG_DATA_DIRS`, and that is set when you log in. If Flatpak was installed or set up after you logged in, log out and back in once. Check with `echo $XDG_DATA_DIRS | tr ':' '\n' | grep flatpak`. ark shows a yellow notice when it detects this, and **Launch** works in the meantime.
 - **Disk numbers look slightly off on btrfs**: that's how btrfs reports usage; the app marks those figures as approximate.
 - **No icon in the launcher**: the entry uses the `system-software-install` icon from your icon theme; some themes don't include it.
 
@@ -168,23 +168,23 @@ To protect more packages (for example your desktop shell), add patterns to `~/.c
 
 - Supports pacman and Flatpak only (Arch, CachyOS, EndeavourOS and similar). Other package managers aren't handled.
 - It doesn't format or repartition disks, edit `fstab`, or manage network drives.
-- AppImages don't get their own icon or menu entries, and App Manager only tracks AppImages it installed itself.
+- AppImages don't get their own icon or menu entries, and ark only tracks AppImages it installed itself.
 - Source archives (`.tar.gz`, `.zip`) and `.sh` installers are not handled.
 - Flatpak runtime cleanup can't show its size before running.
 
 ## Disclaimer
 
-App Manager removes packages, deletes files and runs administrator commands on your system. It shows a preview and asks for confirmation first, and it refuses to remove core system packages, but those safeguards aren't a guarantee. Back up anything you can't afford to lose. As the license says, the software is provided as is, without warranty, and the author isn't liable for any loss or damage from using it (see sections 15 and 16 of the [LICENSE](LICENSE)).
+ark removes packages, deletes files and runs administrator commands on your system. It shows a preview and asks for confirmation first, and it refuses to remove core system packages, but those safeguards aren't a guarantee. Back up anything you can't afford to lose. As the license says, the software is provided as is, without warranty, and the author isn't liable for any loss or damage from using it (see sections 15 and 16 of the [LICENSE](LICENSE)).
 
 ## Reporting bugs
 
-Open an issue and fill in the template: it asks for your distro, desktop, version and the terminal output of running `app-manager`. A screenshot helps for visual problems.
+Open an issue and fill in the template: it asks for your distro, desktop, version and the terminal output of running `ark-manager`. A screenshot helps for visual problems.
 
 ## Development
 
 ```bash
 pip install pytest pyflakes
-python -m pyflakes app_manager.py tests
+python -m pyflakes ark.py tests
 python -m pytest
 ```
 
@@ -196,4 +196,4 @@ Contributions are welcome and are licensed under the same terms as the project (
 
 GPL-3.0-or-later. See [LICENSE](LICENSE). Copyright (C) 2026 ran.
 
-In plain words: you're free to use, study, change and share App Manager. If you share it (modified or not, free or paid), you must keep the copyright notice and give the people you share it with the full source under the same license.
+In plain words: you're free to use, study, change and share ark. If you share it (modified or not, free or paid), you must keep the copyright notice and give the people you share it with the full source under the same license.

@@ -3,8 +3,8 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "app-manager"
-version = "0.7.3"
+name = "ark-manager"
+version = "0.8.0"
 description = "Windows-style app and storage manager for Arch-based Linux: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
@@ -26,10 +26,10 @@ Homepage = "https://github.com/Syncro24/ark"
 Issues = "https://github.com/Syncro24/ark/issues"
 
 [project.scripts]
-app-manager = "app_manager:cli"
+ark-manager = "ark:cli"
 
 [tool.setuptools]
-py-modules = ["app_manager"]
+py-modules = ["ark"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

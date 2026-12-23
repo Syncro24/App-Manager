@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=App Manager
+Name=ark
 GenericName=Install and uninstall apps
 Comment=See your installed apps, remove the ones you don't need, find new ones, and manage drives
-Exec=app-manager
+Exec=ark-manager
 Icon=system-software-install
 Terminal=false
 Categories=System;Settings;PackageManager;

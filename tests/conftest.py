@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parent.parent / "app_manager.py"
+SOURCE = Path(__file__).resolve().parent.parent / "ark.py"
 
 
 class Result:
@@ -30,7 +30,7 @@ def load_module(name):
 def am(monkeypatch):
     """The module imported without Tk, so the pure logic runs on any machine."""
     monkeypatch.setitem(sys.modules, "tkinter", None)
-    return load_module("app_manager_nogui")
+    return load_module("ark_nogui")
 
 
 class Widget:
@@ -98,7 +98,7 @@ def gui(monkeypatch):
     monkeypatch.setitem(sys.modules, "tkinter", tkmod)
     monkeypatch.setitem(sys.modules, "tkinter.ttk", ttkmod)
     monkeypatch.setitem(sys.modules, "tkinter.messagebox", mbmod)
-    mod = load_module("app_manager_gui")
+    mod = load_module("ark_gui")
     monkeypatch.setattr(mod, "run", lambda cmd, **kw: Result("", 1))
     monkeypatch.setattr(mod, "load_drives", lambda: [])
     monkeypatch.setattr(mod, "scan_reclaimable", lambda: [])

@@ -263,7 +263,7 @@ def test_search_shows_each_source_and_survives_failures(gui, monkeypatch, tmp_pa
     app._poll()
     assert later and app.searching is None
     assert app.raw_search[4] == ["Flathub timed out"] and app.raw_search[6] == []
-    assert "ZeroDivisionError" in (tmp_path / "app-manager" / "error.log").read_text()
+    assert "ZeroDivisionError" in (tmp_path / "ark-manager" / "error.log").read_text()
 
 
 def test_removal_preview_uses_flags_pacman_accepts(gui, monkeypatch):

@@ -1,6 +1,6 @@
 # Maintainer: YOUR NAME <you@example.com>
-pkgname=app-manager
-pkgver=0.7.3
+pkgname=ark-manager
+pkgver=0.8.0
 pkgrel=1
 pkgdesc="Windows-style app and storage manager: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space"
 arch=('any')
@@ -19,8 +19,8 @@ source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')  # replace with the real checksum: run `updpkgsums`
 
 package() {
-  cd "$pkgname-$pkgver"
-  install -Dm755 app_manager.py "$pkgdir/usr/bin/app-manager"
-  install -Dm644 packaging/app-manager.desktop "$pkgdir/usr/share/applications/app-manager.desktop"
+  cd "ark-$pkgver"
+  install -Dm755 ark.py "$pkgdir/usr/bin/ark-manager"
+  install -Dm644 packaging/ark-manager.desktop "$pkgdir/usr/share/applications/ark-manager.desktop"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

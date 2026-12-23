@@ -307,12 +307,13 @@ def test_inspect_file(am, tmp_path, monkeypatch):
 
 
 def test_self_install_and_uninstall(am, tmp_path, monkeypatch):
-    monkeypatch.setattr(am, "INSTALL_DIR", tmp_path / "share/app-manager")
-    monkeypatch.setattr(am, "BIN_PATH", tmp_path / "bin/app-manager")
-    monkeypatch.setattr(am, "DESKTOP_PATH", tmp_path / "apps/app-manager.desktop")
+    monkeypatch.setattr(am, "remove_old_install", lambda: None)
+    monkeypatch.setattr(am, "INSTALL_DIR", tmp_path / "share/ark-manager")
+    monkeypatch.setattr(am, "BIN_PATH", tmp_path / "bin/ark-manager")
+    monkeypatch.setattr(am, "DESKTOP_PATH", tmp_path / "apps/ark-manager.desktop")
     monkeypatch.setattr(am.shutil, "which", lambda name: None)
     am.install_self()
-    assert (am.INSTALL_DIR / "app-manager.py").exists()
+    assert (am.INSTALL_DIR / "ark.py").exists()
     assert os.access(am.BIN_PATH, os.X_OK) and "Exec=" in am.DESKTOP_PATH.read_text()
     am.uninstall_self()
     assert not am.BIN_PATH.exists() and not am.DESKTOP_PATH.exists() and not am.INSTALL_DIR.exists()
@@ -363,3 +364,16 @@ def test_session_sees_flatpak_app_folders(am, monkeypatch, tmp_path):
     assert am.session_has_flatpak_dirs({})                          # no Flatpak folders exist: nothing to warn about
     monkeypatch.setattr(am.shutil, "which", lambda name: None)
     assert am.session_has_flatpak_dirs({})                          # Flatpak isn't installed
+
+
+def test_old_app_manager_install_is_replaced(am, monkeypatch, tmp_path):
+    old = tmp_path / "config" / "app-manager"
+    old.mkdir(parents=True)
+    (old / "config.json").write_text('{"include_aur": true}')
+    command = tmp_path / ".local/bin/app-manager"
+    command.parent.mkdir(parents=True)
+    command.write_text("old")
+    monkeypatch.setattr(am, "CONFIG_DIR", tmp_path / "config" / "ark-manager")
+    monkeypatch.setattr(am, "CONFIG_PATH", am.CONFIG_DIR / "config.json")
+    am.remove_old_install(tmp_path)
+    assert am.CONFIG_PATH.read_text() == '{"include_aur": true}' and not command.exists()
