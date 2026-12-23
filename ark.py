@@ -59,7 +59,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1053,7 +1053,7 @@ PAC_FILE_RE = re.compile(
     r"^(?P<name>\S.*?)\s+(?P<size>[\d.,]+ [KMGT]?i?B)\s+(?P<speed>[\d.,]+ [KMGT]?i?B/s)\s+"
     r"(?P<eta>[\d:]+)\s+\[[^\]]*\]\s+(?P<pct>\d+)%\s*$")
 PAC_PHASE_RE = re.compile(
-    r"^\(\s*(?P<n>\d+)/\s*(?P<m>\d+)\)\s+(?P<verb>installing|upgrading|reinstalling|downgrading|"
+    r"^\(\s*(?P<n>\d+)/\s*(?P<m>\d+)\)\s+(?P<verb>installing|upgrading|reinstalling|downgrading|removing|"
     r"checking|loading|resolving|retrieving|downloading|analyzing|running)\s*(?P<what>.*?)\s*"
     r"(?:\[[^\]]*\]\s*\d+%)?\s*$", re.I)
 PAC_STAGE_RE = re.compile(
@@ -1129,7 +1129,9 @@ def bar_text(pct: int, width: int = 16) -> str:
 class ProgressModel:
     """What is being downloaded, how far along each file is, and the overall picture."""
 
-    def __init__(self, plan=None):
+    def __init__(self, plan=None, removing=False):
+        self.removing = removing
+        self.done_word = "Removed ✓" if removing else "Done ✓"
         self.items: list[dict] = []
         self.phase, self.overall, self.speed, self.eta = "Preparing…", 0.0, "", ""
         self._total_pct = None
@@ -1152,10 +1154,9 @@ class ProgressModel:
                 return it
         return None
 
-    @staticmethod
-    def _set(it, pct):
+    def _set(self, it, pct):
         pct = max(0, min(100, pct))
-        state = "Done ✓" if pct >= 100 else f"{pct}%"
+        state = self.done_word if pct >= 100 else f"{pct}%"
         if pct != it["pct"] or state != it["state"]:
             it["pct"], it["state"], it["dirty"] = pct, state, True
 
@@ -1184,6 +1185,13 @@ class ProgressModel:
             self._total_pct = ev["pct"]
             self.speed, self.eta, self.phase = ev["speed"], ev["eta"], "Downloading…"
             self._recompute()
+        elif kind == "phase" and self.removing:
+            if ev["verb"].lower() == "removing":
+                for it in self.items:
+                    if it["key"] == ev["what"]:
+                        self._set(it, 100)
+                self.phase = f"Removing {ev['n']} of {ev['m']}: {ev['what']}"
+                self._recompute()
         elif kind == "phase":
             for it in self.items:
                 self._set(it, 100)                  # downloading is over once pacman moves on
@@ -1216,13 +1224,17 @@ class ProgressModel:
             for it in self.items:
                 self._set(it, 100)
             self.overall = 1.0
+        else:
+            for it in self.items:
+                if self.removing and it["pct"] < 100:
+                    it["state"], it["dirty"] = "Not removed", True
         self.phase = "Done" if ok else "Finished with errors"
 
     def stats_text(self) -> str:
         bits = []
         if self.items:
             done = sum(1 for i in self.items if i["pct"] >= 100)
-            bits.append(f"{done} of {len(self.items)} files")
+            bits.append(f"{done} of {len(self.items)} {'packages' if self.removing else 'files'}")
         if self.speed:
             bits.append(self.speed)
         if self.eta:
@@ -1526,56 +1538,57 @@ class InstallDialog(tk.Toplevel if tk else object):
         self.destroy()
 
 
-class RunWindow(tk.Toplevel if tk else object):
-    """A running job: live download progress, the program's output, and a line to type into
-    (passwords, yes/no questions), so nothing opens in a separate terminal."""
+class JobPanel(tk.Frame if tk else object):
+    """A running job, shown at the bottom of the main window: progress, and under "Show
+    details" the program's output and a line to answer its questions."""
 
-    def __init__(self, parent, title="Working…", plan=None, track=False):
-        super().__init__(parent)
-        self.title(title)
-        self.configure(bg=BG)
-        self.geometry("800x620")
-        self.minsize(640, 440)
+    def __init__(self, parent, title="Working…", plan=None, track=False, removing=False):
+        super().__init__(parent, bg=PANEL)
         self.track = track
-        self.model, self.parser = ProgressModel(plan), ProgressParser()
+        self.running = True
+        self.retry = None
+        self.model = ProgressModel(plan, removing)
+        self.parser = ProgressParser()
         self._rows: set = set()
         self._scheduled = False
         self._cur = ""
         self._sender = None
-        self.phase_var = tk.StringVar(value="Working…")
+        self._details = False
+        self.phase_var = tk.StringVar(value=title)
         self.stats_var = tk.StringVar(value="")
+
+        tk.Label(self, textvariable=self.phase_var, bg=PANEL, fg=FG, font=("Sans", 12, "bold"),
+                 anchor="w").pack(fill="x", padx=16, pady=(12, 4))
         if track:
-            tk.Label(self, textvariable=self.phase_var, bg=BG, fg=FG, font=("Sans", 12, "bold"),
-                     anchor="w").pack(fill="x", padx=16, pady=(14, 6))
-            self.bar = UsageBar(self, 0.0, color=ACCENT, height=14, bg=BG)
+            self.bar = UsageBar(self, 0.0, color=ACCENT, height=10, bg=PANEL)
             self.bar.pack(fill="x", padx=16)
-            tk.Label(self, textvariable=self.stats_var, bg=BG, fg=MUTED, anchor="w").pack(
-                fill="x", padx=16, pady=(4, 6))
-            frame = ttk.Frame(self)
-            frame.pack(fill="both", expand=True, padx=16)
-            self.tree = ttk.Treeview(frame, columns=("name", "size", "bar", "state"),
-                                     show="headings", height=8, selectmode="none")
-            for cid, title_, width, anchor in (("name", "File", 330, "w"), ("size", "Size", 80, "e"),
-                                               ("bar", "Progress", 170, "w"), ("state", "", 80, "e")):
-                self.tree.heading(cid, text=title_)
+            self.tree = ttk.Treeview(self, columns=("name", "size", "bar", "state"), show="",
+                                     height=3, selectmode="none")
+            for cid, width, anchor in (("name", 330, "w"), ("size", 80, "e"),
+                                       ("bar", 170, "w"), ("state", 100, "e")):
                 self.tree.column(cid, width=width, anchor=anchor, stretch=(cid == "name"))
-            sb = AutoScrollbar(frame, command=self.tree.yview)
-            self.tree.configure(yscrollcommand=sb.set)
-            self.tree.pack(side="left", fill="both", expand=True)
-            sb.pack(side="right", fill="y")
-            self.details_btn = ttk.Button(self, text="Show details ▾", command=self._toggle_details)
-            self.details_btn.pack(anchor="w", padx=16, pady=(8, 0))
+            self.tree.pack(fill="x", padx=16, pady=(8, 0))
+        tk.Label(self, textvariable=self.stats_var, bg=PANEL, fg=MUTED, anchor="w").pack(
+            fill="x", padx=16, pady=(4, 0))
+
+        self.buttons = ttk.Frame(self)
+        self.buttons.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+        self.close_btn = ttk.Button(self.buttons, text="Close", command=self.destroy)
+        self.close_btn.pack(side="right")
+        self.cancel_btn = ttk.Button(self.buttons, text="Cancel",
+                                     command=lambda: self._send_raw("\x03"))
+        self.cancel_btn.pack(side="right", padx=(0, 8))
+        self.details_btn = ttk.Button(self.buttons, text="Show details ▾",
+                                      command=self._toggle_details)
+        self.details_btn.pack(side="right", padx=(0, 8))
+
         self.log_frame = ttk.Frame(self)
-        self.text = make_textbox(self.log_frame, font=("Monospace", 9), height=10)
+        self.text = make_textbox(self.log_frame, font=("Monospace", 9), height=7)
         self.text.pack(fill="both", expand=True)
         self.text.mark_set("linestart", "1.0")
         self.text.mark_gravity("linestart", "left")
-        self._details = not track
-        if self._details:
-            self.log_frame.pack(fill="both", expand=True, padx=16, pady=(14, 6))
-
-        row = ttk.Frame(self)
-        row.pack(fill="x", padx=16, pady=(6, 4))
+        row = ttk.Frame(self.log_frame)
+        row.pack(fill="x")
         self.hint_var = tk.StringVar(value="If the program asks something, answer here:")
         tk.Label(row, textvariable=self.hint_var, bg=BG, fg=MUTED, anchor="w").pack(side="top", fill="x")
         self.mask_var = tk.BooleanVar(value=False)
@@ -1589,14 +1602,6 @@ class RunWindow(tk.Toplevel if tk else object):
         self.btn_yes.pack(side="left", padx=(8, 0), pady=(4, 0))
         self.btn_no = ttk.Button(row, text="No", command=lambda: self._send_text("n"))
         self.btn_no.pack(side="left", padx=(8, 0), pady=(4, 0))
-        ttk.Checkbutton(self, text="Hide what I type", variable=self.mask_var,
-                        command=self._apply_mask).pack(anchor="w", padx=16)
-        bottom = ttk.Frame(self)
-        bottom.pack(fill="x", padx=16, pady=(6, 14))
-        self.close_btn = ttk.Button(bottom, text="Close", command=self.destroy)
-        self.close_btn.pack(side="right")
-        self.cancel_btn = ttk.Button(bottom, text="Cancel", command=lambda: self._send_raw("\x03"))
-        self.cancel_btn.pack(side="right", padx=(0, 8))
         self.close_btn.state(["disabled"])
         self.set_sender(None)
         apply_cursors(self)
@@ -1664,9 +1669,9 @@ class RunWindow(tk.Toplevel if tk else object):
                           else "The program is asking you a question:")
         self.mask_var.set(secret)
         self._apply_mask()
-        self.entry.focus_set()
-        if self.track and not self._details:
+        if not self._details:
             self._toggle_details()
+        self.entry.focus_set()
 
     def _toggle_details(self):
         self._details = not self._details
@@ -1700,15 +1705,22 @@ class RunWindow(tk.Toplevel if tk else object):
                     it["state"]))
                 it["dirty"] = False
 
-    def finish(self, ok: bool, terminal: bool = False):
+    def finish(self, ok: bool, terminal: bool = False, note: str = ""):
+        self.running = False
         self.set_sender(None)
-        self.title("Done" if ok else "Finished with errors")
         self._append("\n✔ Done.\n" if ok else "\n⚠ Something reported an error - see above.\n")
         if self.track:
             self.model.finish(ok)
             self._tick()
-            if not ok and not self._details:
-                self._toggle_details()
+        self.phase_var.set("Done ✓" if ok else "Finished with errors")
+        if note:
+            self.phase_var.set("Nothing was uninstalled" if self.model.removing else "Nothing was changed")
+            self.stats_var.set(note)
+            if self.retry:
+                ttk.Button(self.buttons, text="Try again", command=self.retry).pack(
+                    side="right", padx=(0, 8))
+        elif not ok and not self._details:
+            self._toggle_details()
         self.hint_var.set("Finished.")
         self.close_btn.state(["!disabled"])
 
@@ -2048,7 +2060,8 @@ class App(tk.Tk if tk else object):
                  font=("Sans", 9)).pack(fill="x")
         self.side_bar = UsageBar(disk, 0.0, height=6)
         self.side_bar.pack(fill="x", pady=(4, 0))
-        body = ttk.Frame(self)
+        body = self.body = ttk.Frame(self)
+        self.job = None
         body.pack(side="left", fill="both", expand=True)
         self._build_banner(body)
         self.page_installed = ttk.Frame(body)
@@ -2459,9 +2472,9 @@ class App(tk.Tk if tk else object):
         self.wait_window(dlg)
         if dlg.result is None:
             return
-        self.run_uninstall(pac, fps, dlg.result, ais)
+        self.run_uninstall(pac, fps, dlg.result, ais, targets if pac else ())
 
-    def run_uninstall(self, pac, fps, opts, ais=()):
+    def run_uninstall(self, pac, fps, opts, ais=(), targets=()):
         root_cmds, user_cmds, scopes = [], [], {}
         if pac:
             root_cmds.append(["pacman", "-Rns", "--noconfirm", "--", *pac])
@@ -2478,7 +2491,9 @@ class App(tk.Tk if tk else object):
                 (root_cmds if root else user_cmds).append(cmd)
         for r in ais:
             user_cmds.append(["rm", "-f", "--", r["id"], r["desktop"]])
-        self.execute(user_cmds, root_cmds, [], "Uninstalling…")
+        names = list(targets or pac) + [r["id"] for r in fps] + [r["name"] for r in ais]
+        plan = [{"name": n, "key": n, "size": 0} for n in names]
+        self.execute(user_cmds, root_cmds, [], "Uninstalling…", plan=plan)
 
     # -- get apps: search ----------------------------------------------------
     def _aur_toggled(self):
@@ -2913,7 +2928,7 @@ class App(tk.Tk if tk else object):
         else:
             flag = "--from" if kind == "flatpakref" else "--bundle"
             self.execute([["flatpak", "install", "--user", "-y", "--noninteractive", flag, path]],
-                         [], [], False, "Installing…")
+                         [], [], "Installing…")
 
     def _appimage_failed(self, msg):
         self.f_status.set("")
@@ -3097,7 +3112,7 @@ class App(tk.Tk if tk else object):
 
     def _delete_cache(self, names):
         user = [["rm", "-rf", "--", str(CACHE_DIR / n)] for n in names if "/" not in n]
-        self.execute(user, [], [], False, "Cleaning caches…")
+        self.execute(user, [], [], "Cleaning caches…")
 
     def render_drives(self):
         for w in self.drives_frame.winfo_children():
@@ -3282,9 +3297,16 @@ class App(tk.Tk if tk else object):
         """Run jobs inside the app. user_cmds run as you; root_cmds run together as one admin
         script (the system password popup, via pkexec);
         aur_cmds are AUR builds, which may ask questions. All output and prompts show up in the
-        job window, so no separate terminal is ever opened."""
-        track = wants_progress(user_cmds, root_cmds, aur_cmds, plan)
-        win = RunWindow(self, title, plan=plan, track=track)
+        panel at the bottom of the window, so nothing opens separately."""
+        if self.job is not None:
+            if self.job.running:
+                messagebox.showinfo(APP_NAME, "Wait for the current task to finish first.")
+                return
+            self.job.destroy()
+        removing = title.startswith("Uninstalling")
+        track = removing or wants_progress(user_cmds, root_cmds, aur_cmds, plan)
+        win = self.job = JobPanel(self.body, title, plan=plan, track=track, removing=removing)
+        win.pack(side="bottom", fill="x", before=self.banner_slot)
 
         def emit(s):
             self.jobs.put(lambda: win.write(s))
@@ -3297,12 +3319,14 @@ class App(tk.Tk if tk else object):
             return run_streaming(cmd, emit, attach)
 
         def work():
-            ok = True
+            ok, note = True, ""
             for cmd in user_cmds:
                 ok &= stream(cmd) == 0
             if root_cmds:
                 rc = stream([*PKEXEC, "bash", "-c", root_script(root_cmds)])
                 if rc == 126:
+                    if not user_cmds:
+                        note = "The password popup was closed."
                     emit("\nThe password popup was closed, so the administrator task didn’t run.\n")
                 elif rc == 127:
                     emit("\n" + POLKIT_HELP + "\n")
@@ -3318,7 +3342,11 @@ class App(tk.Tk if tk else object):
                 emit("\nNote: this session doesn't include Flatpak's app folders, so the app "
                      "won't show in your launcher until you log out and back in. You can start "
                      "it now with Launch on the Installed tab.\n")
-            self.jobs.put(lambda: win.finish(ok))
+            if note and not aur_cmds:
+                win.retry = lambda: self.execute(user_cmds, root_cmds, aur_cmds, title, plan)
+                self.jobs.put(lambda: win.finish(ok, note=note))
+            else:
+                self.jobs.put(lambda: win.finish(ok))
             self.jobs.put(self.reload)
             self.jobs.put(lambda: self.refresh_storage() if self.mode == "storage" else None)
             self.jobs.put(lambda: self.refresh_downloads() if self.mode == "file" else None)

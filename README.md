@@ -125,7 +125,7 @@ Removing and installing packages needs root. Your system's password popup (polki
 4. On other desktops, use your desktop's agent or `polkit-gnome`. Run only one agent.
 
 ### Live progress
-Installs open a job window with an overall progress bar, speed and time left, and a list of every file and dependency with its own progress. Under **Show details** is the program's full output, and an input line for questions it might ask (yes/no). **Cancel** sends Ctrl+C to the running program.
+Installs and uninstalls show a panel at the bottom of the window with an overall progress bar and each package’s progress. Installs also show speed and time left. Under **Show details** is the program's full output, and an input line for questions it might ask (yes/no). **Cancel** sends Ctrl+C to the running program.
 
 Progress is read from pacman's and Flatpak's own output. If a future version changes its format, the bars may stop moving, but the details view and the install itself keep working.
 

@@ -278,3 +278,10 @@ def test_removal_preview_uses_flags_pacman_accepts(gui, monkeypatch):
     app.confirm_and_remove(["tree"], [], [])
     flags = seen[-1][1]
     assert "p" in flags and "n" not in flags          # pacman rejects --nosave with --print
+
+
+def test_every_execute_call_passes_a_text_title(gui, monkeypatch, tmp_path):
+    mod, app = gui
+    monkeypatch.setattr(mod, "CACHE_DIR", tmp_path)
+    app._delete_cache(["mozilla"])
+    assert app.executed[-1][3] == "Cleaning caches…" and app.plans[-1] is None

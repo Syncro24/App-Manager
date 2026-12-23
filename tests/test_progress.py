@@ -124,9 +124,9 @@ def test_streaming_returns_the_exit_code(am):
     assert am.run_streaming(["python3", "-c", "import sys; sys.exit(3)"], lambda s: None) == 3
 
 
-def test_job_window_shows_progress_and_asks_for_passwords(gui):
+def test_job_panel_shows_progress_and_asks_for_passwords(gui):
     mod, app = gui
-    win = mod.RunWindow(app, "Installing…", plan=PLAN, track=True)
+    win = mod.JobPanel(app, "Installing…", plan=PLAN, track=True)
     win.write(PACMAN.split("(1/4)")[0])
     win._tick()
     assert [i["state"] for i in win.model.items] == ["Done ✓", "Done ✓"] and win.model.overall == 1.0
@@ -152,8 +152,15 @@ def test_execute_runs_inside_the_app_and_never_opens_a_terminal(gui, monkeypatch
     opened, ran = [], []
 
     class Window:
-        def __init__(self, parent, title, plan=None, track=False):
+        def __init__(self, parent, title, plan=None, track=False, removing=False):
             opened.append((title, track, plan))
+            self.running, self.retry = True, None
+
+        def pack(self, **kw):
+            pass
+
+        def destroy(self):
+            pass
 
         def write(self, s):
             pass
@@ -162,9 +169,10 @@ def test_execute_runs_inside_the_app_and_never_opens_a_terminal(gui, monkeypatch
             pass
 
         def finish(self, ok, terminal=False):
+            self.running = False
             ran.append(("finished", ok))
 
-    monkeypatch.setattr(mod, "RunWindow", Window)
+    monkeypatch.setattr(mod, "JobPanel", Window)
     monkeypatch.setattr(mod, "run_streaming", lambda cmd, on_text, on_start=None: ran.append(cmd) or 0)
     monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("terminal!")))
     monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/" + name)
@@ -194,3 +202,13 @@ def test_execute_runs_inside_the_app_and_never_opens_a_terminal(gui, monkeypatch
 def drain(app):
     while not app.jobs.empty():
         app.jobs.get_nowait()()
+
+
+def test_removal_progress_marks_each_package(am):
+    plan = [{"name": n, "key": n, "size": 0} for n in ("tree", "libtree")]
+    model = am.ProgressModel(plan, removing=True)
+    for ev in run_events(am, "(1/2) removing tree                [######] 100%\n"):
+        model.apply(ev)
+    assert [i["state"] for i in model.items] == ["Removed ✓", "Waiting"] and model.overall == 0.5
+    model.finish(False)
+    assert model.items[1]["state"] == "Not removed"
