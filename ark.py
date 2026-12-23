@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1830,19 +1830,6 @@ class AutoScrollbar(ttk.Scrollbar if ttk else object):
         super().set(lo, hi)
 
 
-# the example names shown on each category card of the Get apps page
-CATEGORY_EXAMPLES = {
-    "Internet": "Firefox, Chromium, Discord",
-    "Media": "VLC, OBS Studio, Audacity",
-    "Games": "Steam, Lutris, Prism Launcher",
-    "Graphics": "GIMP, Inkscape, Blender",
-    "Office": "LibreOffice, OnlyOffice, Obsidian",
-    "Development": "Code - OSS, Godot, DBeaver",
-    "Education & Science": "Anki, GeoGebra, Stellarium",
-    "System & Utilities": "Timeshift, btop, Flameshot",
-}
-
-
 def parse_pacman_sl(text: str) -> dict[str, dict]:
     """Parse `pacman -Sl` output into name -> {repo, version} for every package on offer."""
     out: dict[str, dict] = {}
@@ -1856,6 +1843,43 @@ def parse_pacman_sl(text: str) -> dict[str, dict]:
 REPO_CATALOGS = ("/usr/share/swcatalog/xml/*.xml*", "/var/lib/swcatalog/xml/*.xml*")
 FLATHUB_CATALOGS = ("/var/lib/flatpak/appstream/flathub/*/active/appstream.xml.gz",
                     "~/.local/share/flatpak/appstream/flathub/*/active/appstream.xml.gz")
+
+
+def release_time(component) -> int:
+    """When the newest stable release listed for an app came out (0 if unknown)."""
+    newest = 0
+    for release in component.findall("releases/release"):
+        if release.get("type") in ("development", "snapshot"):
+            continue
+        try:
+            if release.get("timestamp"):
+                stamp = int(release.get("timestamp"))
+            else:
+                stamp = int(time.mktime(time.strptime(release.get("date", "")[:10], "%Y-%m-%d")))
+        except (ValueError, OverflowError):
+            continue
+        newest = max(newest, stamp)
+    return newest
+
+
+def recent_results(apps: list[dict], repo_info: dict, installed: set[str], limit: int = 6,
+                   now: float | None = None) -> list[dict]:
+    """The installable apps with the newest releases, newest first."""
+    now = time.time() if now is None else now
+    out: list[dict] = []
+    seen: set[str] = set()
+    ordered = sorted(apps, key=lambda a: (-a.get("released", 0), a["source"] != "repo"))
+    for a in ordered:
+        released = a.get("released", 0)
+        if not 0 < released <= now or a["key"] in seen:
+            continue
+        found = category_results(a["category"], [a], repo_info, installed)
+        if found:
+            seen.add(a["key"])
+            out.append({**found[0], "released": released})
+            if len(out) == limit:
+                break
+    return out
 
 
 def parse_appstream(stream, source: str) -> list[dict]:
@@ -1881,7 +1905,7 @@ def parse_appstream(stream, source: str) -> list[dict]:
                 tags = ";".join(c.text or "" for c in el.findall("categories/category"))
                 apps.append({"key": text.get("id", ident).removesuffix(".desktop").lower(),
                              "id": ident, "source": source, "name": text["name"],
-                             "desc": text.get("summary", ""), "category": main_category(tags), "icon": icon.strip()})
+                             "desc": text.get("summary", ""), "category": main_category(tags), "icon": icon.strip(), "released": release_time(el)})
         root.clear()
     return apps
 
@@ -2386,7 +2410,8 @@ class App(tk.Tk if tk else object):
         self.browse_title = tk.StringVar()
         ttk.Label(self.backbar, textvariable=self.browse_title).pack(side="left", padx=(12, 0))
         self.filter = tk.StringVar()
-        SearchBox(self.backbar, self.filter, "Filter this category…").pack(side="right")
+        self.filter_box = SearchBox(self.backbar, self.filter, "Filter this category…")
+        self.filter_box.pack(side="right")
         self.filter.trace_add("write", lambda *_: self.show_category())
 
         mid = self.gmid = ttk.Frame(self.gbody)
@@ -2434,13 +2459,43 @@ class App(tk.Tk if tk else object):
 
     def _build_categories(self, p):
         ttk.Label(p, text="Browse by category").grid(row=0, column=0, sticky="w", padx=14, pady=8)
-        for i, (category, examples) in enumerate(CATEGORY_EXAMPLES.items()):
-            ttk.Button(p, style="Card.TButton",
-                       text=f"{category}  ›\n" + examples,
+        for i, category in enumerate(c for c in CATEGORY_ORDER if c != "Other"):
+            ttk.Button(p, style="Card.TButton", text=f"{category}  ›",
                        command=lambda c=category: self.open_category(c)
-                       ).grid(row=1 + i // 2, column=i % 2, sticky="ew", padx=(8, 14) if i % 2 else (14, 0), pady=(0, 8))
+                       ).grid(row=1 + i // 2, column=i % 2, sticky="ew",
+                              padx=(8, 14) if i % 2 else (14, 0), pady=(0, 8))
         p.grid_columnconfigure(0, weight=1, uniform="cat")
         p.grid_columnconfigure(1, weight=1, uniform="cat")
+        self.recent = ttk.Frame(p)
+        self.recent.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        for column in range(3):
+            self.recent.grid_columnconfigure(column, weight=1, uniform="recent")
+
+    def _render_recent(self, rows):
+        for child in list(self.recent.winfo_children()):
+            child.destroy()
+        if not rows:
+            return
+        ttk.Label(self.recent, text="Recently updated").grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=14, pady=8)
+        for i, r in enumerate(rows):
+            name = r["name"] if len(r["name"]) <= 24 else r["name"][:23] + "…"
+            ttk.Button(self.recent, style="Card.TButton", image=self.app_icon(r), compound="left",
+                       text=f"  {name}\n  Updated {rel_time(r['released'])}",
+                       command=lambda r=r: self.open_app(r)
+                       ).grid(row=1 + i // 3, column=i % 3, sticky="ew",
+                              padx=(14 if i % 3 == 0 else 8, 14 if i % 3 == 2 else 0), pady=(0, 8))
+
+    def open_app(self, r):
+        """Show one app on its own, selected and ready to install."""
+        self.search_token += 1
+        self.searching = self.raw_search = self.browse = None
+        self._show_list(r["name"], filterable=False)
+        self._fill_results([{**r, "installed": r["id"] in self.installed_ids() or r["installed"]}])
+        self.gtree.selection_set(list(self.results))
+        set_empty(self.gtree_empty, "")
+        self.g_status.set(r["name"])
+        self.show_get_details()
 
     def show_categories(self):
         self.search_token += 1  # ignore searches still running
@@ -2451,11 +2506,15 @@ class App(tk.Tk if tk else object):
         self.gbody.pack_forget()
         self.gcats.pack(fill="both", expand=True)
 
-    def _show_list(self, category=None):
+    def _show_list(self, category=None, filterable=True):
         self.gcats.pack_forget()
         self.gbody.pack(fill="both", expand=True)
         if category:
             self.browse_title.set(category)
+            if filterable:
+                self.filter_box.pack(side="right")
+            else:
+                self.filter_box.pack_forget()
             self.backbar.pack(fill="x", padx=14, pady=(0, 8), before=self.gmid)
         else:
             self.backbar.pack_forget()
@@ -2559,12 +2618,17 @@ class App(tk.Tk if tk else object):
 
         def work():
             try:
-                self.get_catalog()
+                apps = self.get_catalog()[0]
+                info = {}
+                if shutil.which("pacman"):
+                    info = parse_pacman_sl(run(["pacman", "-Sl"], timeout=SEARCH_TIMEOUT).stdout)
+                recent = recent_results(apps, info, self.installed_ids())
             except Exception:  # noqa: BLE001
                 log_error(traceback.format_exc())
                 return
 
             def done():
+                self._render_recent(recent)
                 self.refresh_table()
                 if self.raw_search or self.browse:
                     self.show_results()

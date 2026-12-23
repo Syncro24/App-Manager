@@ -389,3 +389,13 @@ def test_parse_appstream_keeps_apps_and_skips_translations(am):
     apps = am.parse_appstream(io.BytesIO(xml), "flatpak")
     assert [(a["id"], a["name"], a["category"], a["key"]) for a in apps] == [
         ("org.x.App", "Right", "Internet", "org.x.app")]
+
+
+def test_recent_apps_are_installable_and_newest_first(am):
+    def app(name, released):
+        return {"key": name, "id": name, "source": "repo", "name": name, "desc": "",
+                "category": "Internet", "released": released}
+
+    apps = [app("old", 10), app("new", 20), app("missing", 30), app("future", 999), app("never", 0)]
+    info = {n: {"repo": "extra", "version": "1"} for n in ("old", "new", "future", "never")}
+    assert [r["id"] for r in am.recent_results(apps, info, set(), now=100)] == ["new", "old"]

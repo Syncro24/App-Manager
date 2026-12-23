@@ -313,3 +313,10 @@ def test_category_browse(gui, monkeypatch):
     app.show_categories()
     app._poll()                                   # a late answer must not refill the page
     assert app.results == {}
+
+
+def test_open_recent_app(gui):
+    mod, app = gui
+    row = make_results()["0|repo|spotifyd"]
+    app.open_app({**row, "version": "1.0"})
+    assert [r["id"] for r in app.results.values()] == ["spotifyd"] and app.browse is None
