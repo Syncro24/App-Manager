@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.11.1"
+VERSION = "0.12.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1370,6 +1370,7 @@ def setup_style(root) -> None:
                 rowheight=28, borderwidth=0)
     s.configure("Treeview.Heading", background=BG, foreground=MUTED, relief="flat",
                 padding=(8, 6), font=("Sans", 9, "bold"))
+    s.configure("Apps.Treeview", rowheight=38)
     s.map("Treeview.Heading", background=[("active", PANEL)])
     s.map("Treeview", background=[("selected", SEL)], foreground=[("selected", FG)])
     s.configure("TEntry", fieldbackground=PANEL, foreground=FG, insertcolor=FG, padding=7,
@@ -1867,6 +1868,7 @@ def parse_appstream(stream, source: str) -> list[dict]:
             continue
         if el.get("type") in ("desktop-application", "desktop"):
             text = {}
+            icon = next((i.text or "" for i in el.findall("icon") if i.get("type") == "cached"), "")
             for child in el:  # entries with xml:lang are translations
                 if child.tag in ("id", "name", "summary", "pkgname") and not child.attrib:
                     text[child.tag] = (child.text or "").strip()
@@ -1879,9 +1881,42 @@ def parse_appstream(stream, source: str) -> list[dict]:
                 tags = ";".join(c.text or "" for c in el.findall("categories/category"))
                 apps.append({"key": text.get("id", ident).removesuffix(".desktop").lower(),
                              "id": ident, "source": source, "name": text["name"],
-                             "desc": text.get("summary", ""), "category": main_category(tags)})
+                             "desc": text.get("summary", ""), "category": main_category(tags), "icon": icon.strip()})
         root.clear()
     return apps
+
+
+REPO_ICON_DIRS = ("/usr/share/swcatalog/icons/*", "/var/lib/swcatalog/icons/*")
+
+
+def icon_index(bases) -> dict[str, str]:
+    """file name -> path for the catalog icons under these folders (64 px preferred)."""
+    out: dict[str, str] = {}
+    for size in ("64x64", "48x48", "128x128"):
+        for base in bases:
+            for path in glob.glob(f"{base}/{size}/*.png"):
+                out.setdefault(os.path.basename(path), path)
+    return out
+
+
+def desktop_icon(desktop_file: str) -> str:
+    """The PNG behind a launcher's Icon= line, or "" (Tk can't draw SVG icons)."""
+    name = ""
+    try:
+        with open(desktop_file, encoding="utf-8", errors="ignore") as fh:
+            name = next((ln[5:].strip() for ln in fh if ln.startswith("Icon=")), "")
+    except OSError:
+        return ""
+    if name.startswith("/"):
+        return name if name.endswith(".png") and os.path.exists(name) else ""
+    if not name:
+        return ""
+    for size in ("48x48", "64x64", "32x32", "128x128", "256x256"):
+        path = f"/usr/share/icons/hicolor/{size}/apps/{name}.png"
+        if os.path.exists(path):
+            return path
+    path = f"/usr/share/pixmaps/{name}.png"
+    return path if os.path.exists(path) else ""
 
 
 def load_catalog() -> tuple[list[dict], list[str]]:
@@ -1896,7 +1931,12 @@ def load_catalog() -> tuple[list[dict], list[str]]:
         for path in files:
             try:
                 with (gzip.open if path.endswith(".gz") else open)(path, "rb") as fh:
-                    apps += parse_appstream(fh, source)
+                    found = parse_appstream(fh, source)
+                icons = icon_index(REPO_ICON_DIRS if source == "repo"
+                                   else (str(Path(path).parent / "icons"),))
+                for a in found:
+                    a["icon"] = icons.get(a["icon"], "")
+                apps += found
             except (OSError, EOFError, ET.ParseError, StopIteration):
                 log_error(traceback.format_exc())
                 notes.append(f"couldn’t read {Path(path).name}")
@@ -1938,6 +1978,20 @@ def category_results(category: str, apps: list[dict], repo_info: dict, installed
         seen_names.add(a["name"].lower())
         rest.append(row)
     return sorted(rest, key=lambda r: r["name"].lower())
+
+
+def load_icon(path: str):
+    """A list-sized (about 32 px) image; a plain square when there is no usable file."""
+    if path:
+        try:
+            image = tk.PhotoImage(file=path)
+            factor = max(1, round(image.width() / 32))
+            return image.subsample(factor) if factor > 1 else image
+        except Exception:  # noqa: BLE001 - a broken icon must not break the list
+            pass
+    image = tk.PhotoImage(width=32, height=32)
+    image.put("#3a4366", to=(0, 0, 32, 32))
+    return image
 
 
 class ScrollFrame(ttk.Frame if ttk else object):
@@ -2112,7 +2166,7 @@ SORT_KEYS = {
 GET_COLUMNS = (
     ("name", "Name", 190, "w"),
     ("desc", "Description", 280, "w"),
-    ("source", "Source", 130, "w"),
+    ("source", "Source", 180, "w"),
     ("version", "Version", 100, "w"),
     ("trust", "Trust info", 210, "w"),
     ("state", "", 90, "e"),
@@ -2127,6 +2181,8 @@ class App(tk.Tk if tk else object):
         self.minsize(900, 540)
         self.cfg = load_config()
         self.rows: list[dict] = []
+        self.catalog, self.icon_paths, self.icon_images = None, {}, {}
+        self.catalog_lock, self.catalog_requested = threading.Lock(), False
         self.by_iid: dict[str, dict] = {}
         self.sort_col, self.sort_rev = "name", False
         self.jobs: queue.Queue = queue.Queue()
@@ -2270,16 +2326,18 @@ class App(tk.Tk if tk else object):
         mid = ttk.Frame(p)
         mid.pack(fill="both", expand=True, padx=14)
         self._inst_mid = mid
-        self.tree = ttk.Treeview(mid, columns=[c[0] for c in COLUMNS], show="headings",
+        self.tree = ttk.Treeview(mid, columns=[c[0] for c in COLUMNS], show="tree headings",
+                                 style="Apps.Treeview",
                                  selectmode="extended")
         for cid, title, width, anchor in COLUMNS:
-            self.tree.heading(cid, text=title, command=lambda c=cid: self.sort_by(c))
+            self.tree.heading(cid, text=title, anchor=anchor, command=lambda c=cid: self.sort_by(c))
             self.tree.column(cid, width=width, anchor=anchor, stretch=(cid == "name"))
         sb = AutoScrollbar(mid, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.tree_empty = tk.Label(self.tree, text="", bg=PANEL, fg=MUTED, font=("Sans", 11))
+        self.tree.column("#0", width=56, stretch=False)
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self.show_details())
         self.tree.bind("<Delete>", lambda _e: self.uninstall())
         self.tree.bind("<Return>", lambda _e: self.launch_selected())
@@ -2320,7 +2378,6 @@ class App(tk.Tk if tk else object):
         ttk.Button(top, text="Search", command=self.do_search).pack(side="right")
 
         self.browse, self.browse_rows = None, {}
-        self.catalog = None
         self.gcats = ScrollFrame(p)
         self._build_categories(self.gcats.inner)
         self.gbody = ttk.Frame(p)
@@ -2334,10 +2391,11 @@ class App(tk.Tk if tk else object):
 
         mid = self.gmid = ttk.Frame(self.gbody)
         mid.pack(fill="both", expand=True, padx=14)
-        self.gtree = ttk.Treeview(mid, columns=[c[0] for c in GET_COLUMNS], show="headings",
+        self.gtree = ttk.Treeview(mid, columns=[c[0] for c in GET_COLUMNS], show="tree headings",
+                                  style="Apps.Treeview",
                                   selectmode="extended")
         for cid, title, width, anchor in GET_COLUMNS:
-            self.gtree.heading(cid, text=title)
+            self.gtree.heading(cid, text=title, anchor=anchor)
             self.gtree.column(cid, width=width, anchor=anchor, stretch=(cid == "desc"))
         sb = AutoScrollbar(mid, command=self.gtree.yview)
         self.gtree.configure(yscrollcommand=sb.set)
@@ -2350,6 +2408,7 @@ class App(tk.Tk if tk else object):
         self.gtree.tag_configure("installed", foreground=MUTED)
         self.gtree_empty = tk.Label(self.gtree, text="", bg=PANEL, fg=MUTED, font=("Sans", 11))
         set_empty(self.gtree_empty, "Type a name above and press Enter to search.")
+        self.gtree.column("#0", width=56, stretch=False)
         self.gtree.bind("<<TreeviewSelect>>", lambda _e: self.show_get_details())
         self.gtree.bind("<Return>", lambda _e: self.install_selected())
 
@@ -2412,21 +2471,18 @@ class App(tk.Tk if tk else object):
         self.show_get_details()
         set_empty(self.gtree_empty, "Loading…")
         self.g_status.set("Checking what’s available…")
-        cached = self.catalog
         self.filter.set("")
 
         def work():
-            info, catalog = {}, cached
+            info = {}
             try:
                 if shutil.which("pacman"):
                     info = parse_pacman_sl(run(["pacman", "-Sl"], timeout=SEARCH_TIMEOUT).stdout)
-                if catalog is None:
-                    catalog = load_catalog()
+                self.get_catalog()
             except Exception:  # noqa: BLE001
                 log_error(traceback.format_exc())
 
             def done():
-                self.catalog = catalog
                 if token == self.search_token:
                     self.browse_rows = info
                     self.show_category()
@@ -2479,10 +2535,52 @@ class App(tk.Tk if tk else object):
     def _loaded(self, rows):
         self.rows = rows
         self.refresh_table()
+        self.request_catalog()
         self.update_sidebar_disk()
         self._update_banner()
         if self.raw_search or self.browse:
             self.show_results()  # refresh "Installed ✓" marks
+
+    # -- icons ---------------------------------------------------------------
+    def get_catalog(self):
+        """Read the catalogs once; safe to call from a background thread."""
+        with self.catalog_lock:
+            if self.catalog is None:
+                catalog = load_catalog()
+                self.icon_paths = {(a["source"], a["id"]): a.get("icon", "") for a in catalog[0]}
+                self.catalog = catalog
+            return self.catalog
+
+    def request_catalog(self):
+        """Fetch the icons in the background, then redraw the lists with them."""
+        if self.catalog_requested:
+            return
+        self.catalog_requested = True
+
+        def work():
+            try:
+                self.get_catalog()
+            except Exception:  # noqa: BLE001
+                log_error(traceback.format_exc())
+                return
+
+            def done():
+                self.refresh_table()
+                if self.raw_search or self.browse:
+                    self.show_results()
+
+            self.jobs.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def app_icon(self, r):
+        source = "repo" if r["source"] == "pacman" else r["source"]
+        path = self.icon_paths.get((source, r["id"]), "")
+        if not path and r.get("desktop_file"):
+            path = desktop_icon(r["desktop_file"])
+        if path not in self.icon_images:
+            self.icon_images[path] = load_icon(path)
+        return self.icon_images[path]
 
     def installed_ids(self) -> set[str]:
         return {r["id"] for r in self.rows}
@@ -2526,7 +2624,7 @@ class App(tk.Tk if tk else object):
         for r in rows:
             iid = f'{r["source"]}|{r["installation"]}|{r["id"]}'
             self.by_iid[iid] = r
-            self.tree.insert("", "end", iid=iid, values=(
+            self.tree.insert("", "end", iid=iid, image=self.app_icon(r), values=(
                 r["name"], r["id"], r.get("category", ""), r["version"],
                 human(r["size"]) if r["size"] else "", r["date"] or "—",
                 {"flatpak": "Flatpak", "appimage": "AppImage"}.get(r["source"], "pacman")))
@@ -2793,7 +2891,7 @@ class App(tk.Tk if tk else object):
             self.results[iid] = r
             tags = ("installed",) if r["installed"] else (r["tag"],)
             desc = (r["desc"][:90] + "…") if len(r["desc"]) > 90 else r["desc"]
-            self.gtree.insert("", "end", iid=iid, tags=tags, values=(
+            self.gtree.insert("", "end", iid=iid, tags=tags, image=self.app_icon(r), values=(
                 r["name"], desc, r["label"], r["version"], r["trust"],
                 "Installed ✓" if r["installed"] else "Install"))
         again = [i for i, r in self.results.items() if (r["source"], r["id"]) in keep]
@@ -2958,7 +3056,7 @@ class App(tk.Tk if tk else object):
                                   selectmode="browse")
         for cid, title, width, anchor in (("name", "File", 440, "w"), ("type", "Type", 150, "w"),
                                           ("size", "Size", 90, "e"), ("date", "Downloaded", 110, "w")):
-            self.ftree.heading(cid, text=title)
+            self.ftree.heading(cid, text=title, anchor=anchor)
             self.ftree.column(cid, width=width, anchor=anchor, stretch=(cid == "name"))
         sb = AutoScrollbar(mid, command=self.ftree.yview)
         self.ftree.configure(yscrollcommand=sb.set)

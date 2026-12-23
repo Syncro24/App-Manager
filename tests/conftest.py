@@ -83,7 +83,7 @@ class SyncThread:
 def gui(monkeypatch):
     """The module imported with a fake Tk, plus a running App whose threads run inline."""
     tkmod = types.ModuleType("tkinter")
-    for name in ("Tk", "Toplevel", "Text", "Label", "Frame", "Canvas"):
+    for name in ("Tk", "Toplevel", "Text", "Label", "Frame", "Canvas", "PhotoImage"):
         setattr(tkmod, name, Widget)
     tkmod.StringVar = tkmod.BooleanVar = Var
     tkmod.TclError = Exception
