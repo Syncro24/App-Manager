@@ -8,7 +8,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 *The Storage tab: reclaimable space, drive health and partition usage.*
 
-> **Status: beta (0.7.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
+> **Status: beta (0.10.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
 
 ## Features
 
@@ -22,6 +22,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 - Core system and desktop packages are protected and can't be removed from here.
 
 ### Get apps
+- **Browse by category:** before you search, eight category cards show hand-picked apps. Apps your enabled repos don't have (such as Steam without multilib) are left out.
 - Search official repos, Flathub and (optionally) the AUR in one place.
 - Every result shows where it comes from and how much to trust it:
 
@@ -78,24 +79,58 @@ Optional (the app tells you when one is missing):
 | `gnome-disk-utility` or `partitionmanager` | The Partition Manager button |
 | A polkit agent | Any task that needs administrator rights |
 
-## Install
+## Install, update and uninstall
+
+Install and update must be run **from inside the project folder**, the one that contains `ark.py`. Run anywhere else, `python3 ark.py` fails with `No such file or directory`.
+
+### Install
+
+With git:
 
 ```bash
 git clone https://github.com/Syncro24/Ark.git
-cd Ark
+cd Ark                      # go into the folder that was just created
 python3 ark.py --install
 ```
 
-This puts the program in `~/.local/share/ark-manager/`, a command in `~/.local/bin/ark-manager`, and a launcher entry in `~/.local/share/applications/`. Open it from your app launcher (search "ark") or run `ark-manager`. Make sure `~/.local/bin` is on your `PATH` if you want the command in a terminal.
-
-To update, pull the repo and run `--install` again. Your settings are kept.
+Without git: on the GitHub page choose **Code → Download ZIP**, then:
 
 ```bash
-python3 ark.py --uninstall   # removes the program, launcher and command
-python3 ark.py --version
+cd ~/Downloads              # or wherever you saved the ZIP
+unzip Ark-main.zip
+cd Ark-main                 # the ZIP's folder is named Ark-main, not Ark
+python3 ark.py --install
 ```
 
-Settings in `~/.config/ark-manager/` are left alone on uninstall.
+This puts the program in `~/.local/share/ark-manager/`, a command in `~/.local/bin/ark-manager`, and a launcher entry in `~/.local/share/applications/`. Open it from your app launcher (search "ark") or run `ark-manager`.
+
+### Update
+
+For a git clone (change `~/Ark` if you cloned it somewhere else):
+
+```bash
+cd ~/Ark
+git pull
+python3 ark.py --install
+```
+
+For a ZIP, download it again and repeat the ZIP steps. Your settings are kept.
+
+### Uninstall
+
+This works from any folder, even if you deleted the downloaded one:
+
+```bash
+~/.local/bin/ark-manager --uninstall
+```
+
+It removes the program, command and launcher entry. Settings in `~/.config/ark-manager/` are kept. To remove those too:
+
+```bash
+rm -rf ~/.config/ark-manager
+```
+
+To check the installed version: `~/.local/bin/ark-manager --version`
 
 Packagers: an Arch `PKGBUILD` is in `packaging/arch/`. It needs a tagged release before it can go on the AUR.
 

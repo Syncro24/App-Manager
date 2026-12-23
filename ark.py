@@ -59,7 +59,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1386,6 +1386,9 @@ def setup_style(root) -> None:
     s.map("TButton", background=[("pressed", THUMB), ("active", SEL), ("disabled", PANEL2)],
           foreground=[("disabled", DISABLED_FG)], bordercolor=[("focus", ACCENT)],
           lightcolor=[("focus", ACCENT)], darkcolor=[("focus", ACCENT)])
+    s.configure("Card.TButton", background=PANEL, foreground=FG, anchor="w", padding=(16, 10),
+                borderwidth=0)
+    s.map("Card.TButton", background=[("active", SEL)])
     s.configure("Nav.TButton", background=PANEL, foreground=SOFT, anchor="w", padding=(14, 10))
     s.configure("NavOn.TButton", background=SEL, foreground=FG, anchor="w", padding=(14, 10),
                 font=("Sans", 10, "bold"))
@@ -1824,6 +1827,75 @@ class AutoScrollbar(ttk.Scrollbar if ttk else object):
         super().set(lo, hi)
 
 
+# Hand-picked apps for the Get apps page: (name, what it does, source, id).
+# "repo" ids are pacman package names, "flatpak" ids are Flathub app ids.
+CURATED = {
+    "Internet": [("Firefox", "Web browser", "repo", "firefox"),
+                 ("Chromium", "Web browser", "repo", "chromium"),
+                 ("Discord", "Voice and text chat", "repo", "discord"),
+                 ("Thunderbird", "Email", "repo", "thunderbird"),
+                 ("qBittorrent", "Torrent client", "repo", "qbittorrent"),
+                 ("Zen Browser", "Web browser", "flatpak", "app.zen_browser.zen")],
+    "Media": [("VLC", "Video and music player", "repo", "vlc"),
+              ("OBS Studio", "Screen recording and streaming", "repo", "obs-studio"),
+              ("Audacity", "Audio editor", "repo", "audacity")],
+    "Games": [("Steam", "Game store and launcher", "repo", "steam"),
+              ("Lutris", "Game launcher", "repo", "lutris"),
+              ("Prism Launcher", "Minecraft launcher", "repo", "prismlauncher")],
+    "Graphics": [("GIMP", "Image editor", "repo", "gimp"),
+                 ("Inkscape", "Vector drawing", "repo", "inkscape"),
+                 ("Blender", "3D modelling and animation", "repo", "blender")],
+    "Office": [("LibreOffice", "Office suite", "repo", "libreoffice-fresh"),
+               ("OnlyOffice", "Office suite", "flatpak", "org.onlyoffice.desktopeditors"),
+               ("Obsidian", "Notes", "repo", "obsidian")],
+    "Development": [("Code - OSS", "Code editor (open-source VS Code)", "repo", "code"),
+                    ("Godot", "Game engine", "repo", "godot"),
+                    ("DBeaver", "Database tool", "repo", "dbeaver")],
+    "Education & Science": [("Anki", "Flashcards", "flatpak", "net.ankiweb.Anki"),
+                            ("GeoGebra", "Math tools", "flatpak", "org.geogebra.GeoGebra"),
+                            ("Stellarium", "Planetarium", "repo", "stellarium")],
+    "System & Utilities": [("Timeshift", "System snapshots", "repo", "timeshift"),
+                           ("btop", "System monitor", "repo", "btop"),
+                           ("Flameshot", "Screenshots", "repo", "flameshot")],
+}
+
+
+def parse_pacman_si(text: str) -> dict[str, dict]:
+    """Parse `pacman -Si` output (C locale) into name -> {repo, version}."""
+    out: dict[str, dict] = {}
+    repo = name = ""
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "Repository":
+            repo = value
+        elif key == "Name":
+            name = value
+        elif key == "Version" and name and name not in out:  # first repo wins, as in pacman
+            out[name] = {"repo": repo, "version": value}
+    return out
+
+
+def curated_results(category: str, repo_info: dict, installed: set[str]) -> list[dict]:
+    """The picks of one category that this computer can install, in list order."""
+    res = []
+    for name, desc, source, ident in CURATED[category]:
+        if source == "repo":
+            info = repo_info.get(ident)
+            if not info:
+                continue  # not in any enabled repo (e.g. Steam without multilib)
+            row = build_results(name, [{**info, "name": ident, "desc": desc,
+                                        "installed": False}], [], [], installed)[0]
+        else:
+            if not shutil.which("flatpak"):
+                continue
+            row = build_results(name, [], [{"id": ident, "name": name, "desc": desc,
+                                            "version": "", "remote": "flathub"}], [], installed)[0]
+        row["name"] = name
+        res.append(row)
+    return res
+
+
 class ScrollFrame(ttk.Frame if ttk else object):
     """A frame whose content scrolls vertically, but only when it doesn't fit."""
 
@@ -2203,7 +2275,16 @@ class App(tk.Tk if tk else object):
                         command=self._aur_toggled).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="Search", command=self.do_search).pack(side="right")
 
-        mid = ttk.Frame(p)
+        self.browse, self.browse_rows = None, {}
+        self.gcats = ScrollFrame(p)
+        self._build_categories(self.gcats.inner)
+        self.gbody = ttk.Frame(p)
+        self.backbar = ttk.Frame(self.gbody)
+        ttk.Button(self.backbar, text="‹ Back", command=self.show_categories).pack(side="left")
+        self.browse_title = tk.StringVar()
+        ttk.Label(self.backbar, textvariable=self.browse_title).pack(side="left", padx=(12, 0))
+
+        mid = self.gmid = ttk.Frame(self.gbody)
         mid.pack(fill="both", expand=True, padx=14)
         self.gtree = ttk.Treeview(mid, columns=[c[0] for c in GET_COLUMNS], show="headings",
                                   selectmode="extended")
@@ -2224,13 +2305,13 @@ class App(tk.Tk if tk else object):
         self.gtree.bind("<<TreeviewSelect>>", lambda _e: self.show_get_details())
         self.gtree.bind("<Return>", lambda _e: self.install_selected())
 
-        self.gdetails = make_textbox(p, height=6, state="disabled")
+        self.gdetails = make_textbox(self.gbody, height=6, state="disabled")
         self.gdetails.tag_configure("bold", font=("Sans", 11, "bold"))
         self.gdetails.tag_configure("soft", foreground=SOFT)
         self.gdetails.tag_configure("warn", foreground=C_AUR)
         self.gdetails.pack(fill="x", padx=14, pady=(8, 0))
 
-        bottom = ttk.Frame(p)
+        bottom = ttk.Frame(self.gbody)
         bottom.pack(fill="x", padx=14, pady=10)
         self.g_status = tk.StringVar(value="Type a name and press Enter to search.")
         ttk.Label(bottom, textvariable=self.g_status, style="Muted.TLabel").pack(side="left")
@@ -2241,6 +2322,79 @@ class App(tk.Tk if tk else object):
         self.btn_pkgbuild.pack(side="right", padx=(0, 8))
         self.btn_install.state(["disabled"])
         self.btn_pkgbuild.state(["disabled"])
+        self.q.trace_add("write", lambda *_: self.q.get() or self.show_categories())
+        self.gcats.pack(fill="both", expand=True)
+
+    def _build_categories(self, p):
+        ttk.Label(p, text="Browse by category").grid(row=0, column=0, sticky="w", padx=14, pady=8)
+        for i, (category, picks) in enumerate(CURATED.items()):
+            ttk.Button(p, style="Card.TButton",
+                       text=f"{category}  ›\n" + ", ".join(x[0] for x in picks[:3]),
+                       command=lambda c=category: self.open_category(c)
+                       ).grid(row=1 + i // 2, column=i % 2, sticky="ew", padx=(8, 14) if i % 2 else (14, 0), pady=(0, 8))
+        p.grid_columnconfigure(0, weight=1, uniform="cat")
+        p.grid_columnconfigure(1, weight=1, uniform="cat")
+
+    def show_categories(self):
+        self.search_token += 1  # ignore searches still running
+        self.searching = self.raw_search = self.browse = None
+        self.gtree.delete(*self.gtree.get_children())
+        self.results.clear()
+        self.show_get_details()
+        self.gbody.pack_forget()
+        self.gcats.pack(fill="both", expand=True)
+
+    def _show_list(self, category=None):
+        self.gcats.pack_forget()
+        self.gbody.pack(fill="both", expand=True)
+        if category:
+            self.browse_title.set(category)
+            self.backbar.pack(fill="x", padx=14, pady=(0, 8), before=self.gmid)
+        else:
+            self.backbar.pack_forget()
+
+    def open_category(self, category):
+        self.search_token += 1
+        token = self.search_token
+        self.searching = self.raw_search = None
+        self.browse, self.browse_rows = category, None
+        self.gtree.delete(*self.gtree.get_children())
+        self.results.clear()
+        self._show_list(category)
+        self.show_get_details()
+        set_empty(self.gtree_empty, "Loading…")
+        self.g_status.set("Checking what’s available…")
+        names = [x[3] for x in CURATED[category] if x[2] == "repo"]
+
+        def work():
+            info = {}
+            try:
+                if names and shutil.which("pacman"):
+                    r = run(["pacman", "-Si", "--", *names], timeout=SEARCH_TIMEOUT)
+                    info = parse_pacman_si(r.stdout)  # missing names only set the exit code
+            except Exception:  # noqa: BLE001
+                log_error(traceback.format_exc())
+
+            def done():
+                if token == self.search_token:
+                    self.browse_rows = info
+                    self.show_category()
+
+            self.jobs.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_category(self):
+        if not self.browse or self.browse_rows is None:
+            return  # still loading
+        res = curated_results(self.browse, self.browse_rows, self.installed_ids())
+        src = self.get_source.get()
+        if src != "All sources":
+            res = [r for r in res if r["source"] == ("repo" if src == "Official repos" else "flatpak")]
+        self._fill_results(res)
+        set_empty(self.gtree_empty, "" if res else "None of these are available from this source.")
+        self.g_status.set(f"{len(res)} picks in {self.browse}")
+        self.show_get_details()
 
     # -- thread -> UI plumbing -----------------------------------------------
     def _poll(self):
@@ -2276,7 +2430,7 @@ class App(tk.Tk if tk else object):
         self.refresh_table()
         self.update_sidebar_disk()
         self._update_banner()
-        if self.raw_search:
+        if self.raw_search or self.browse:
             self.show_results()  # refresh "Installed ✓" marks
 
     def installed_ids(self) -> set[str]:
@@ -2512,6 +2666,8 @@ class App(tk.Tk if tk else object):
         if self.searching == (query, use_aur):
             return  # this exact search is already running
         self.searching = (query, use_aur)
+        self.browse = None
+        self._show_list()
         self.search_token += 1
         tok = self.search_token
         sources = [("repos", search_repos), ("Flathub", search_flathub)]
@@ -2553,6 +2709,9 @@ class App(tk.Tk if tk else object):
             threading.Thread(target=work, args=(label, fn), daemon=True).start()
 
     def show_results(self):
+        if self.browse:
+            self.show_category()
+            return
         if not self.raw_search:
             return
         query, repo, fps, aur, errors, aur_used, pending = self.raw_search
@@ -2563,6 +2722,18 @@ class App(tk.Tk if tk else object):
         elif src == "Flathub":
             res = [r for r in res if r["source"] == "flatpak"]
         res = res[:80]
+        self._fill_results(res)
+        set_empty(self.gtree_empty, "" if res or pending else f"No results for “{query}”. Try another name"
+                  + ("." if aur_used else ", or tick Include AUR."))
+        msg = f"{len(res)} results for “{query}”" + (" · AUR included" if aur_used else "")
+        if pending:
+            msg += f" · still searching {', '.join(pending)}…"
+        if errors:
+            msg += " · " + "; ".join(errors)
+        self.g_status.set(msg)
+        self.show_get_details()
+
+    def _fill_results(self, res):
         keep = {(r["source"], r["id"]) for r in self.selected_results()}
         self.gtree.delete(*self.gtree.get_children())
         self.results.clear()
@@ -2577,15 +2748,6 @@ class App(tk.Tk if tk else object):
         again = [i for i, r in self.results.items() if (r["source"], r["id"]) in keep]
         if again:
             self.gtree.selection_set(again)
-        set_empty(self.gtree_empty, "" if res or pending else f"No results for “{query}”. Try another name"
-                  + ("." if aur_used else ", or tick Include AUR."))
-        msg = f"{len(res)} results for “{query}”" + (" · AUR included" if aur_used else "")
-        if pending:
-            msg += f" · still searching {', '.join(pending)}…"
-        if errors:
-            msg += " · " + "; ".join(errors)
-        self.g_status.set(msg)
-        self.show_get_details()
 
     def selected_results(self) -> list[dict]:
         return [self.results[i] for i in self.gtree.selection() if i in self.results]

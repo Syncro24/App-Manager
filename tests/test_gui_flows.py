@@ -285,3 +285,23 @@ def test_every_execute_call_passes_a_text_title(gui, monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "CACHE_DIR", tmp_path)
     app._delete_cache(["mozilla"])
     assert app.executed[-1][3] == "Cleaning caches…" and app.plans[-1] is None
+
+
+def test_category_browse(gui, monkeypatch):
+    mod, app = gui
+    si = "Repository : extra\nName : firefox\nVersion : 1.0\n"
+    monkeypatch.setattr(mod, "run", lambda cmd, **kw: type("R", (), {"stdout": si})())
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/" + name)
+    app.get_source.set("All sources")
+    app.open_category("Internet")
+    app._poll()
+    assert [r["name"] for r in app.results.values()] == ["Firefox", "Zen Browser"]
+    app.get_source.set("Official repos")
+    app.show_results()
+    assert [r["id"] for r in app.results.values()] == ["firefox"]
+    app.show_categories()
+    assert app.browse is None and app.results == {}
+    app.open_category("Internet")
+    app.show_categories()
+    app._poll()                                   # a late answer must not refill the page
+    assert app.results == {}
