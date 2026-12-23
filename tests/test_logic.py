@@ -377,3 +377,15 @@ def test_old_app_manager_install_is_replaced(am, monkeypatch, tmp_path):
     monkeypatch.setattr(am, "CONFIG_PATH", am.CONFIG_DIR / "config.json")
     am.remove_old_install(tmp_path)
     assert am.CONFIG_PATH.read_text() == '{"include_aur": true}' and not command.exists()
+
+
+def test_parse_appstream_keeps_apps_and_skips_translations(am):
+    import io
+    xml = b"""<components><component type="desktop-application"><id>org.x.App.desktop</id>
+    <name xml:lang="de">Falsch</name><name>Right</name><summary>Does things</summary>
+    <categories><category>Network</category></categories>
+    <bundle type="flatpak">app/org.x.App/x86_64/stable</bundle></component>
+    <component type="addon"><id>a</id><name>Addon</name></component></components>"""
+    apps = am.parse_appstream(io.BytesIO(xml), "flatpak")
+    assert [(a["id"], a["name"], a["category"], a["key"]) for a in apps] == [
+        ("org.x.App", "Right", "Internet", "org.x.app")]

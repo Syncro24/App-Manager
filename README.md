@@ -8,7 +8,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 *The Storage tab: reclaimable space, drive health and partition usage.*
 
-> **Status: beta (0.10.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
+> **Status: beta (0.11.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
 
 ## Features
 
@@ -22,7 +22,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 - Core system and desktop packages are protected and can't be removed from here.
 
 ### Get apps
-- **Browse by category:** before you search, eight category cards show hand-picked apps. Apps your enabled repos don't have (such as Steam without multilib) are left out.
+- **Browse by category:** before you search, eight category cards open a list with recommended picks first, then every app in that category from A to Z, with a filter box. The full list comes from the AppStream catalogs of your repos and Flathub. Apps your enabled repos don't have are left out.
 - Search official repos, Flathub and (optionally) the AUR in one place.
 - Every result shows where it comes from and how much to trust it:
 
@@ -72,6 +72,7 @@ Optional (the app tells you when one is missing):
 | Package | Needed for |
 | --- | --- |
 | `paru` or `yay` | Installing from the AUR |
+| `archlinux-appstream-data` | Listing all repo apps in the categories |
 | `smartmontools` | Drive health checks |
 | `udisks2` | Mount, unmount, eject |
 | `pacman-contrib` | Package cache cleanup (`paccache`) |

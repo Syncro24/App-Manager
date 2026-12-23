@@ -32,6 +32,7 @@ import codecs
 import configparser
 import fcntl
 import glob
+import gzip
 import hashlib
 import json
 import os
@@ -49,6 +50,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
@@ -59,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1860,19 +1862,108 @@ CURATED = {
 }
 
 
-def parse_pacman_si(text: str) -> dict[str, dict]:
-    """Parse `pacman -Si` output (C locale) into name -> {repo, version}."""
+def parse_pacman_sl(text: str) -> dict[str, dict]:
+    """Parse `pacman -Sl` output into name -> {repo, version} for every package on offer."""
     out: dict[str, dict] = {}
-    repo = name = ""
     for line in text.splitlines():
-        key, _, value = line.partition(":")
-        key, value = key.strip(), value.strip()
-        if key == "Repository":
-            repo = value
-        elif key == "Name":
-            name = value
-        elif key == "Version" and name and name not in out:  # first repo wins, as in pacman
-            out[name] = {"repo": repo, "version": value}
+        parts = line.split()
+        if len(parts) >= 3:
+            out.setdefault(parts[1], {"repo": parts[0], "version": parts[2]})  # first repo wins
+    return out
+
+
+REPO_CATALOGS = ("/usr/share/swcatalog/xml/*.xml*", "/var/lib/swcatalog/xml/*.xml*")
+FLATHUB_CATALOGS = ("/var/lib/flatpak/appstream/flathub/*/active/appstream.xml.gz",
+                    "~/.local/share/flatpak/appstream/flathub/*/active/appstream.xml.gz")
+
+
+def parse_appstream(stream, source: str) -> list[dict]:
+    """Desktop apps in an AppStream catalog. Read piece by piece: the files are large."""
+    apps = []
+    parser = ET.iterparse(stream, events=("start", "end"))
+    _event, root = next(parser)
+    for event, el in parser:
+        if event != "end" or el.tag != "component":
+            continue
+        if el.get("type") in ("desktop-application", "desktop"):
+            text = {}
+            for child in el:  # entries with xml:lang are translations
+                if child.tag in ("id", "name", "summary", "pkgname") and not child.attrib:
+                    text[child.tag] = (child.text or "").strip()
+            ident = text.get("pkgname", "")
+            if source == "flatpak":
+                bundle = next((b.text or "" for b in el.findall("bundle")
+                               if b.get("type") == "flatpak"), "")
+                ident = bundle.split("/")[1] if bundle.startswith("app/") else ""
+            if ident and text.get("name"):
+                tags = ";".join(c.text or "" for c in el.findall("categories/category"))
+                apps.append({"key": text.get("id", ident).removesuffix(".desktop").lower(),
+                             "id": ident, "source": source, "name": text["name"],
+                             "desc": text.get("summary", ""), "category": main_category(tags)})
+        root.clear()
+    return apps
+
+
+def load_catalog() -> tuple[list[dict], list[str]]:
+    """Every app in the installed catalogs, plus a note for each catalog that is missing."""
+    repo_files = [p for pattern in REPO_CATALOGS for p in glob.glob(pattern)]
+    flat_files = [p for pattern in FLATHUB_CATALOGS
+                  for p in glob.glob(os.path.expanduser(pattern))]
+    if flat_files:  # system and user installs hold the same list: read only the newest
+        flat_files = [max(flat_files, key=os.path.getmtime)]
+    apps, notes = [], []
+    for source, files in (("repo", repo_files), ("flatpak", flat_files)):
+        for path in files:
+            try:
+                with (gzip.open if path.endswith(".gz") else open)(path, "rb") as fh:
+                    apps += parse_appstream(fh, source)
+            except (OSError, EOFError, ET.ParseError, StopIteration):
+                log_error(traceback.format_exc())
+                notes.append(f"couldn’t read {Path(path).name}")
+    if not repo_files:
+        notes.append("install archlinux-appstream-data to list all repo apps")
+    return apps, notes
+
+
+def category_results(category: str, apps: list[dict], repo_info: dict, installed: set[str],
+                     source: str = "", text: str = "") -> list[dict]:
+    """Recommended picks, then every other app of the category from A to Z, under headings."""
+    text = text.strip().lower()
+
+    def wanted(r):
+        return (not source or r["source"] == source) and (
+            text in r["name"].lower() or text in r["desc"].lower())
+
+    picks = [r for r in curated_results(category, repo_info, installed) if wanted(r)]
+    seen_ids = {r["id"] for r in picks}
+    seen_names = {r["name"].lower() for r in picks}
+    seen_keys: set[str] = set()
+    rest = []
+    for a in sorted(apps, key=lambda a: a["source"] != "repo"):  # the repo copy wins
+        if a["category"] != category or not wanted(a):
+            continue
+        if a["id"] in seen_ids or a["key"] in seen_keys or a["name"].lower() in seen_names:
+            continue
+        if a["source"] == "repo":
+            info = repo_info.get(a["id"])
+            if not info:
+                continue
+            row = build_results("", [{**info, "name": a["id"], "desc": a["desc"],
+                                      "installed": False}], [], [], installed)[0]
+        else:
+            if not shutil.which("flatpak"):
+                continue
+            row = build_results("", [], [{**a, "version": "", "remote": "flathub"}], [],
+                                installed)[0]
+        row["name"] = a["name"]
+        seen_keys.add(a["key"])
+        seen_names.add(a["name"].lower())
+        rest.append(row)
+    rest.sort(key=lambda r: r["name"].lower())
+    out = []
+    for title, rows in (("Recommended", picks), ("All apps (A–Z)", rest)):
+        if rows:
+            out += [{"header": title}, *rows]
     return out
 
 
@@ -2276,6 +2367,7 @@ class App(tk.Tk if tk else object):
         ttk.Button(top, text="Search", command=self.do_search).pack(side="right")
 
         self.browse, self.browse_rows = None, {}
+        self.catalog = None
         self.gcats = ScrollFrame(p)
         self._build_categories(self.gcats.inner)
         self.gbody = ttk.Frame(p)
@@ -2283,6 +2375,9 @@ class App(tk.Tk if tk else object):
         ttk.Button(self.backbar, text="‹ Back", command=self.show_categories).pack(side="left")
         self.browse_title = tk.StringVar()
         ttk.Label(self.backbar, textvariable=self.browse_title).pack(side="left", padx=(12, 0))
+        self.filter = tk.StringVar()
+        SearchBox(self.backbar, self.filter, "Filter this category…").pack(side="right")
+        self.filter.trace_add("write", lambda *_: self.show_category())
 
         mid = self.gmid = ttk.Frame(self.gbody)
         mid.pack(fill="both", expand=True, padx=14)
@@ -2295,6 +2390,7 @@ class App(tk.Tk if tk else object):
         self.gtree.configure(yscrollcommand=sb.set)
         self.gtree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self.gtree.tag_configure("header", foreground=FG, background=SEL, font=("Sans", 10, "bold"))
         self.gtree.tag_configure("repo", foreground=C_REPO)
         self.gtree.tag_configure("flatpak", foreground=C_FLATPAK)
         self.gtree.tag_configure("aur", foreground=C_AUR)
@@ -2364,18 +2460,21 @@ class App(tk.Tk if tk else object):
         self.show_get_details()
         set_empty(self.gtree_empty, "Loading…")
         self.g_status.set("Checking what’s available…")
-        names = [x[3] for x in CURATED[category] if x[2] == "repo"]
+        cached = self.catalog
+        self.filter.set("")
 
         def work():
-            info = {}
+            info, catalog = {}, cached
             try:
-                if names and shutil.which("pacman"):
-                    r = run(["pacman", "-Si", "--", *names], timeout=SEARCH_TIMEOUT)
-                    info = parse_pacman_si(r.stdout)  # missing names only set the exit code
+                if shutil.which("pacman"):
+                    info = parse_pacman_sl(run(["pacman", "-Sl"], timeout=SEARCH_TIMEOUT).stdout)
+                if catalog is None:
+                    catalog = load_catalog()
             except Exception:  # noqa: BLE001
                 log_error(traceback.format_exc())
 
             def done():
+                self.catalog = catalog
                 if token == self.search_token:
                     self.browse_rows = info
                     self.show_category()
@@ -2387,13 +2486,14 @@ class App(tk.Tk if tk else object):
     def show_category(self):
         if not self.browse or self.browse_rows is None:
             return  # still loading
-        res = curated_results(self.browse, self.browse_rows, self.installed_ids())
-        src = self.get_source.get()
-        if src != "All sources":
-            res = [r for r in res if r["source"] == ("repo" if src == "Official repos" else "flatpak")]
+        src = {"Official repos": "repo", "Flathub": "flatpak"}.get(self.get_source.get(), "")
+        apps, notes = self.catalog or ([], ["app catalog unavailable"])
+        res = category_results(self.browse, apps, self.browse_rows, self.installed_ids(),
+                               src, self.filter.get())
         self._fill_results(res)
-        set_empty(self.gtree_empty, "" if res else "None of these are available from this source.")
-        self.g_status.set(f"{len(res)} picks in {self.browse}")
+        set_empty(self.gtree_empty, "" if res else "No apps match.")
+        count = sum("header" not in r for r in res)
+        self.g_status.set(" · ".join([f"{count} apps in {self.browse}", *notes]))
         self.show_get_details()
 
     # -- thread -> UI plumbing -----------------------------------------------
@@ -2738,6 +2838,10 @@ class App(tk.Tk if tk else object):
         self.gtree.delete(*self.gtree.get_children())
         self.results.clear()
         for i, r in enumerate(res):
+            if "header" in r:
+                self.gtree.insert("", "end", iid=f"header{i}", tags=("header",),
+                                  values=(r["header"], "", "", "", "", ""))
+                continue
             iid = f"{i}|{r['source']}|{r['id']}"
             self.results[iid] = r
             tags = ("installed",) if r["installed"] else (r["tag"],)

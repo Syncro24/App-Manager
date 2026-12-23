@@ -289,16 +289,22 @@ def test_every_execute_call_passes_a_text_title(gui, monkeypatch, tmp_path):
 
 def test_category_browse(gui, monkeypatch):
     mod, app = gui
-    si = "Repository : extra\nName : firefox\nVersion : 1.0\n"
+    si = "extra firefox 1.0\nextra dillo 3.0\n"
+    apps = [{"key": "dillo", "id": "dillo", "source": "repo", "name": "Dillo", "desc": "Small browser",
+             "category": "Internet"}]
+    monkeypatch.setattr(mod, "load_catalog", lambda: (apps, []))
     monkeypatch.setattr(mod, "run", lambda cmd, **kw: type("R", (), {"stdout": si})())
     monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/" + name)
     app.get_source.set("All sources")
     app.open_category("Internet")
     app._poll()
-    assert [r["name"] for r in app.results.values()] == ["Firefox", "Zen Browser"]
+    assert [r["name"] for r in app.results.values()] == ["Firefox", "Zen Browser", "Dillo"]
     app.get_source.set("Official repos")
     app.show_results()
-    assert [r["id"] for r in app.results.values()] == ["firefox"]
+    assert [r["id"] for r in app.results.values()] == ["firefox", "dillo"]
+    app.filter.set("small")
+    app.show_category()
+    assert [r["id"] for r in app.results.values()] == ["dillo"]
     app.show_categories()
     assert app.browse is None and app.results == {}
     app.open_category("Internet")
