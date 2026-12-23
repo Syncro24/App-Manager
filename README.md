@@ -75,6 +75,7 @@ Optional (the app tells you when one is missing):
 | --- | --- |
 | `paru` or `yay` | Installing from the AUR |
 | `archlinux-appstream-data` | Listing all repo apps in the categories |
+| `librsvg` | Showing SVG app icons |
 | `smartmontools` | Drive health checks |
 | `udisks2` | Mount, unmount, eject |
 | `pacman-contrib` | Package cache cleanup (`paccache`) |

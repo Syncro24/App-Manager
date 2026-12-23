@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1923,24 +1923,57 @@ def icon_index(bases) -> dict[str, str]:
     return out
 
 
+ICON_ROOTS = ("~/.local/share/icons", "/usr/share/icons",
+              "/var/lib/flatpak/exports/share/icons", "~/.local/share/flatpak/exports/share/icons")
+PIXMAP_DIR = "/usr/share/pixmaps"
+
+
+def find_icon_file(name: str) -> str:
+    """The PNG or SVG file behind an icon name: the standard theme first, then any theme."""
+    if name.startswith("/"):
+        return name if name.endswith((".png", ".svg")) and os.path.exists(name) else ""
+    if not name:
+        return ""
+    safe = glob.escape(name)
+    roots = [os.path.expanduser(r) for r in ICON_ROOTS]
+    patterns = [f"{r}/hicolor/{size}/apps/{safe}.png" for r in roots
+                for size in ("48x48", "64x64", "32x32", "128x128", "256x256")]
+    patterns += [f"{r}/hicolor/scalable/apps/{safe}.svg" for r in roots]
+    patterns += [f"{PIXMAP_DIR}/{safe}.{ext}" for ext in ("png", "svg")]
+    patterns += [f"{r}/*/{middle}/{safe}.{ext}" for r in roots
+                 for middle in ("*/apps", "apps/*", "*/*") for ext in ("svg", "png")]
+    for pattern in patterns:
+        found = sorted(glob.glob(pattern))
+        if found:
+            return found[0]
+    return ""
+
+
+def svg_to_png(path: str) -> str:
+    """Draw an SVG icon into a cached 32 px PNG with rsvg-convert ("" if that isn't possible)."""
+    if not shutil.which("rsvg-convert"):
+        return ""
+    try:
+        stamp = f"{path}:{os.path.getmtime(path)}"
+        folder = CACHE_DIR / "ark-manager" / "icons"
+        target = folder / (hashlib.sha256(stamp.encode()).hexdigest()[:24] + ".png")
+        if not target.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            run(["rsvg-convert", "-w", "32", "-h", "32", "-a", "-o", str(target), path], timeout=5)
+        return str(target) if target.exists() else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 def desktop_icon(desktop_file: str) -> str:
-    """The PNG behind a launcher's Icon= line, or "" (Tk can't draw SVG icons)."""
-    name = ""
+    """A drawable image for a launcher's Icon= line, or ""."""
     try:
         with open(desktop_file, encoding="utf-8", errors="ignore") as fh:
             name = next((ln[5:].strip() for ln in fh if ln.startswith("Icon=")), "")
     except OSError:
         return ""
-    if name.startswith("/"):
-        return name if name.endswith(".png") and os.path.exists(name) else ""
-    if not name:
-        return ""
-    for size in ("48x48", "64x64", "32x32", "128x128", "256x256"):
-        path = f"/usr/share/icons/hicolor/{size}/apps/{name}.png"
-        if os.path.exists(path):
-            return path
-    path = f"/usr/share/pixmaps/{name}.png"
-    return path if os.path.exists(path) else ""
+    path = find_icon_file(name)
+    return svg_to_png(path) if path.endswith(".svg") else path
 
 
 def load_catalog() -> tuple[list[dict], list[str]]:
@@ -2606,7 +2639,8 @@ class App(tk.Tk if tk else object):
         with self.catalog_lock:
             if self.catalog is None:
                 catalog = load_catalog()
-                self.icon_paths = {(a["source"], a["id"]): a.get("icon", "") for a in catalog[0]}
+                self.icon_paths = {(a["source"], a["id"]): a["icon"]
+                                   for a in catalog[0] if a.get("icon")}
                 self.catalog = catalog
             return self.catalog
 
@@ -2622,10 +2656,15 @@ class App(tk.Tk if tk else object):
                 info = {}
                 if shutil.which("pacman"):
                     info = parse_pacman_sl(run(["pacman", "-Sl"], timeout=SEARCH_TIMEOUT).stdout)
-                recent = recent_results(apps, info, self.installed_ids())
             except Exception:  # noqa: BLE001
                 log_error(traceback.format_exc())
                 return
+
+            try:
+                recent = recent_results(apps, info, self.installed_ids())
+            except Exception:  # noqa: BLE001
+                log_error(traceback.format_exc())
+                recent = []
 
             def done():
                 self._render_recent(recent)

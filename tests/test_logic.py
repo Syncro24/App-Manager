@@ -399,3 +399,16 @@ def test_recent_apps_are_installable_and_newest_first(am):
     apps = [app("old", 10), app("new", 20), app("missing", 30), app("future", 999), app("never", 0)]
     info = {n: {"repo": "extra", "version": "1"} for n in ("old", "new", "future", "never")}
     assert [r["id"] for r in am.recent_results(apps, info, set(), now=100)] == ["new", "old"]
+
+
+def test_icons_are_found_including_svg_and_other_themes(am, monkeypatch, tmp_path):
+    monkeypatch.setattr(am, "ICON_ROOTS", (str(tmp_path),))
+    monkeypatch.setattr(am, "PIXMAP_DIR", str(tmp_path / "pixmaps"))
+    for rel in ("hicolor/scalable/apps/calc.svg", "breeze/apps/48/files.svg", "pixmaps/term.png"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    assert am.find_icon_file("calc").endswith("calc.svg")
+    assert am.find_icon_file("files").endswith("files.svg")
+    assert am.find_icon_file("term").endswith("term.png")
+    assert am.find_icon_file("nothing") == ""
