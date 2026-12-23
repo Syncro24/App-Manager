@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.13.1"
+VERSION = "0.13.2"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1918,8 +1918,9 @@ def icon_index(bases) -> dict[str, str]:
     out: dict[str, str] = {}
     for size in ("64x64", "48x48", "128x128"):
         for base in bases:
-            for path in glob.glob(f"{base}/{size}/*.png"):
-                out.setdefault(os.path.basename(path), path)
+            for ext in ("png", "jxl"):
+                for path in glob.glob(f"{base}/{size}/*.{ext}"):
+                    out.setdefault(os.path.basename(path), path)
     return out
 
 
@@ -1949,17 +1950,28 @@ def find_icon_file(name: str) -> str:
     return ""
 
 
-def svg_to_png(path: str) -> str:
-    """Draw an SVG icon into a cached 32 px PNG with rsvg-convert ("" if that isn't possible)."""
-    if not shutil.which("rsvg-convert"):
+def png_cache_path(path: str) -> Path:
+    """Where the PNG copy of an SVG or JPEG XL icon is kept."""
+    stamp = f"{path}:{os.path.getmtime(path)}"
+    return CACHE_DIR / "ark-manager" / "icons" / (
+        hashlib.sha256(stamp.encode()).hexdigest()[:24] + ".png")
+
+
+def to_png(path: str) -> str:
+    """Convert an icon Tk can't draw into a cached PNG ("" if that isn't possible)."""
+    tool = "djxl" if path.endswith(".jxl") else "rsvg-convert"
+    if not shutil.which(tool):
         return ""
     try:
-        stamp = f"{path}:{os.path.getmtime(path)}"
-        folder = CACHE_DIR / "ark-manager" / "icons"
-        target = folder / (hashlib.sha256(stamp.encode()).hexdigest()[:24] + ".png")
+        target = png_cache_path(path)
         if not target.exists():
-            folder.mkdir(parents=True, exist_ok=True)
-            run(["rsvg-convert", "-w", "32", "-h", "32", "-a", "-o", str(target), path], timeout=5)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_name("part-" + target.name)  # never leave a half-written icon
+            cmd = ([tool, path, str(part)] if tool == "djxl"
+                   else [tool, "-w", "32", "-h", "32", "-a", "-o", str(part), path])
+            run(cmd, timeout=5)
+            if part.exists():
+                part.replace(target)
         return str(target) if target.exists() else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -1973,7 +1985,7 @@ def desktop_icon(desktop_file: str) -> str:
     except OSError:
         return ""
     path = find_icon_file(name)
-    return svg_to_png(path) if path.endswith(".svg") else path
+    return to_png(path) if path.endswith(".svg") else path
 
 
 def load_catalog() -> tuple[list[dict], list[str]]:
@@ -2240,6 +2252,7 @@ class App(tk.Tk if tk else object):
         self.rows: list[dict] = []
         self.catalog, self.icon_paths, self.icon_images = None, {}, {}
         self.catalog_lock, self.catalog_requested = threading.Lock(), False
+        self.icons_wanted, self.icons_tried, self.recent_rows = set(), set(), []
         self.by_iid: dict[str, dict] = {}
         self.sort_col, self.sort_rev = "name", False
         self.jobs: queue.Queue = queue.Queue()
@@ -2505,6 +2518,7 @@ class App(tk.Tk if tk else object):
             self.recent.grid_columnconfigure(column, weight=1, uniform="recent")
 
     def _render_recent(self, rows):
+        self.recent_rows = rows
         for child in list(self.recent.winfo_children()):
             child.destroy()
         if not rows:
@@ -2518,6 +2532,7 @@ class App(tk.Tk if tk else object):
                        command=lambda r=r: self.open_app(r)
                        ).grid(row=1 + i // 3, column=i % 3, sticky="ew",
                               padx=(14 if i % 3 == 0 else 8, 14 if i % 3 == 2 else 0), pady=(0, 8))
+        self.convert_icons()
 
     def open_app(self, r):
         """Show one app on its own, selected and ready to install."""
@@ -2679,11 +2694,44 @@ class App(tk.Tk if tk else object):
     def app_icon(self, r):
         source = "repo" if r["source"] == "pacman" else r["source"]
         path = self.icon_paths.get((source, r["id"]), "")
+        if path.endswith(".jxl"):
+            try:
+                target = png_cache_path(path)
+            except OSError:
+                path = ""
+            else:
+                if target.exists():
+                    path = str(target)
+                else:  # convert in the background; show the fallback until then
+                    if path not in self.icons_tried:
+                        self.icons_wanted.add(path)
+                    path = ""
         if not path and r.get("desktop_file"):
             path = desktop_icon(r["desktop_file"])
         if path not in self.icon_images:
             self.icon_images[path] = load_icon(path)
         return self.icon_images[path]
+
+    def convert_icons(self):
+        """Convert the queued catalog icons without freezing the window, then redraw them."""
+        if not self.icons_wanted:
+            return
+        wanted = list(self.icons_wanted)
+        self.icons_tried.update(wanted)
+        self.icons_wanted.clear()
+
+        def work():
+            for path in wanted:
+                to_png(path)
+            self.jobs.put(self.redraw_icons)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def redraw_icons(self):
+        for tree, rows in ((self.tree, self.by_iid), (self.gtree, self.results)):
+            for iid, r in list(rows.items()):
+                tree.item(iid, image=self.app_icon(r))
+        self._render_recent(self.recent_rows)
 
     def installed_ids(self) -> set[str]:
         return {r["id"] for r in self.rows}
@@ -2731,6 +2779,7 @@ class App(tk.Tk if tk else object):
                 r["name"], r["id"], r.get("category", ""), r["version"],
                 human(r["size"]) if r["size"] else "", r["date"] or "—",
                 {"flatpak": "Flatpak", "appimage": "AppImage"}.get(r["source"], "pacman")))
+        self.convert_icons()
         still = [i for i in keep if i in self.by_iid]
         if still:
             self.tree.selection_set(still)
@@ -2997,6 +3046,7 @@ class App(tk.Tk if tk else object):
             self.gtree.insert("", "end", iid=iid, tags=tags, image=self.app_icon(r), values=(
                 r["name"], desc, r["label"], r["version"], r["trust"],
                 "Installed ✓" if r["installed"] else "Install"))
+        self.convert_icons()
         again = [i for i, r in self.results.items() if (r["source"], r["id"]) in keep]
         if again:
             self.gtree.selection_set(again)

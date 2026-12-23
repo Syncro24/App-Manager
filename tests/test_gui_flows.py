@@ -320,3 +320,28 @@ def test_open_recent_app(gui):
     row = make_results()["0|repo|spotifyd"]
     app.open_app({**row, "version": "1.0"})
     assert [r["id"] for r in app.results.values()] == ["spotifyd"] and app.browse is None
+
+
+def test_jxl_icons_are_converted_once_then_used(gui, monkeypatch, tmp_path):
+    mod, app = gui
+    monkeypatch.setattr(mod, "CACHE_DIR", tmp_path / "cache")
+    icon = tmp_path / "a.jxl"
+    icon.write_text("x")
+    converted = []
+
+    def fake_convert(path):
+        converted.append(path)
+        target = mod.png_cache_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("png")
+
+    monkeypatch.setattr(mod, "to_png", fake_convert)
+    loaded = []
+    monkeypatch.setattr(mod, "load_icon", lambda p: loaded.append(p) or p)
+    app.icon_paths = {("repo", "a"): str(icon)}
+    row = {"source": "repo", "id": "a"}
+    app.app_icon(row)
+    app.convert_icons()
+    app.app_icon(row)
+    app.convert_icons()
+    assert converted == [str(icon)] and loaded[-1].endswith(".png")
