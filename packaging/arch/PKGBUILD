@@ -4,7 +4,7 @@ pkgver=0.8.0
 pkgrel=1
 pkgdesc="Windows-style app and storage manager: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space"
 arch=('any')
-url="https://github.com/Syncro24/ark"
+url="https://github.com/Syncro24/Ark"
 license=('GPL-3.0-or-later')
 depends=('python' 'tk')
 optdepends=('flatpak: Flatpak apps and Flathub search'
@@ -19,7 +19,7 @@ source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')  # replace with the real checksum: run `updpkgsums`
 
 package() {
-  cd "ark-$pkgver"
+  cd "Ark-$pkgver"
   install -Dm755 ark.py "$pkgdir/usr/bin/ark-manager"
   install -Dm644 packaging/ark-manager.desktop "$pkgdir/usr/share/applications/ark-manager.desktop"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"

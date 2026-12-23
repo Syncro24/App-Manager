@@ -81,8 +81,8 @@ Optional (the app tells you when one is missing):
 ## Install
 
 ```bash
-git clone https://github.com/Syncro24/ark.git
-cd ark
+git clone https://github.com/Syncro24/Ark.git
+cd Ark
 python3 ark.py --install
 ```
 
