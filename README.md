@@ -81,7 +81,7 @@ Optional (the app tells you when one is missing):
 ## Install
 
 ```bash
-git clone https://github.com/Syncro24/app-manager.git
+git clone https://github.com/Syncro24/ark.git
 cd app-manager
 python3 app_manager.py --install
 ```
