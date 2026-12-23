@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1829,36 +1829,16 @@ class AutoScrollbar(ttk.Scrollbar if ttk else object):
         super().set(lo, hi)
 
 
-# Hand-picked apps for the Get apps page: (name, what it does, source, id).
-# "repo" ids are pacman package names, "flatpak" ids are Flathub app ids.
-CURATED = {
-    "Internet": [("Firefox", "Web browser", "repo", "firefox"),
-                 ("Chromium", "Web browser", "repo", "chromium"),
-                 ("Discord", "Voice and text chat", "repo", "discord"),
-                 ("Thunderbird", "Email", "repo", "thunderbird"),
-                 ("qBittorrent", "Torrent client", "repo", "qbittorrent"),
-                 ("Zen Browser", "Web browser", "flatpak", "app.zen_browser.zen")],
-    "Media": [("VLC", "Video and music player", "repo", "vlc"),
-              ("OBS Studio", "Screen recording and streaming", "repo", "obs-studio"),
-              ("Audacity", "Audio editor", "repo", "audacity")],
-    "Games": [("Steam", "Game store and launcher", "repo", "steam"),
-              ("Lutris", "Game launcher", "repo", "lutris"),
-              ("Prism Launcher", "Minecraft launcher", "repo", "prismlauncher")],
-    "Graphics": [("GIMP", "Image editor", "repo", "gimp"),
-                 ("Inkscape", "Vector drawing", "repo", "inkscape"),
-                 ("Blender", "3D modelling and animation", "repo", "blender")],
-    "Office": [("LibreOffice", "Office suite", "repo", "libreoffice-fresh"),
-               ("OnlyOffice", "Office suite", "flatpak", "org.onlyoffice.desktopeditors"),
-               ("Obsidian", "Notes", "repo", "obsidian")],
-    "Development": [("Code - OSS", "Code editor (open-source VS Code)", "repo", "code"),
-                    ("Godot", "Game engine", "repo", "godot"),
-                    ("DBeaver", "Database tool", "repo", "dbeaver")],
-    "Education & Science": [("Anki", "Flashcards", "flatpak", "net.ankiweb.Anki"),
-                            ("GeoGebra", "Math tools", "flatpak", "org.geogebra.GeoGebra"),
-                            ("Stellarium", "Planetarium", "repo", "stellarium")],
-    "System & Utilities": [("Timeshift", "System snapshots", "repo", "timeshift"),
-                           ("btop", "System monitor", "repo", "btop"),
-                           ("Flameshot", "Screenshots", "repo", "flameshot")],
+# the example names shown on each category card of the Get apps page
+CATEGORY_EXAMPLES = {
+    "Internet": "Firefox, Chromium, Discord",
+    "Media": "VLC, OBS Studio, Audacity",
+    "Games": "Steam, Lutris, Prism Launcher",
+    "Graphics": "GIMP, Inkscape, Blender",
+    "Office": "LibreOffice, OnlyOffice, Obsidian",
+    "Development": "Code - OSS, Godot, DBeaver",
+    "Education & Science": "Anki, GeoGebra, Stellarium",
+    "System & Utilities": "Timeshift, btop, Flameshot",
 }
 
 
@@ -1927,22 +1907,20 @@ def load_catalog() -> tuple[list[dict], list[str]]:
 
 def category_results(category: str, apps: list[dict], repo_info: dict, installed: set[str],
                      source: str = "", text: str = "") -> list[dict]:
-    """Recommended picks, then every other app of the category from A to Z, under headings."""
+    """Every app of the category that this computer can install, from A to Z."""
     text = text.strip().lower()
 
     def wanted(r):
         return (not source or r["source"] == source) and (
             text in r["name"].lower() or text in r["desc"].lower())
 
-    picks = [r for r in curated_results(category, repo_info, installed) if wanted(r)]
-    seen_ids = {r["id"] for r in picks}
-    seen_names = {r["name"].lower() for r in picks}
+    seen_names: set[str] = set()
     seen_keys: set[str] = set()
     rest = []
     for a in sorted(apps, key=lambda a: a["source"] != "repo"):  # the repo copy wins
         if a["category"] != category or not wanted(a):
             continue
-        if a["id"] in seen_ids or a["key"] in seen_keys or a["name"].lower() in seen_names:
+        if a["key"] in seen_keys or a["name"].lower() in seen_names:
             continue
         if a["source"] == "repo":
             info = repo_info.get(a["id"])
@@ -1959,32 +1937,7 @@ def category_results(category: str, apps: list[dict], repo_info: dict, installed
         seen_keys.add(a["key"])
         seen_names.add(a["name"].lower())
         rest.append(row)
-    rest.sort(key=lambda r: r["name"].lower())
-    out = []
-    for title, rows in (("Recommended", picks), ("All apps (A–Z)", rest)):
-        if rows:
-            out += [{"header": title}, *rows]
-    return out
-
-
-def curated_results(category: str, repo_info: dict, installed: set[str]) -> list[dict]:
-    """The picks of one category that this computer can install, in list order."""
-    res = []
-    for name, desc, source, ident in CURATED[category]:
-        if source == "repo":
-            info = repo_info.get(ident)
-            if not info:
-                continue  # not in any enabled repo (e.g. Steam without multilib)
-            row = build_results(name, [{**info, "name": ident, "desc": desc,
-                                        "installed": False}], [], [], installed)[0]
-        else:
-            if not shutil.which("flatpak"):
-                continue
-            row = build_results(name, [], [{"id": ident, "name": name, "desc": desc,
-                                            "version": "", "remote": "flathub"}], [], installed)[0]
-        row["name"] = name
-        res.append(row)
-    return res
+    return sorted(rest, key=lambda r: r["name"].lower())
 
 
 class ScrollFrame(ttk.Frame if ttk else object):
@@ -2390,7 +2343,6 @@ class App(tk.Tk if tk else object):
         self.gtree.configure(yscrollcommand=sb.set)
         self.gtree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        self.gtree.tag_configure("header", foreground=FG, background=SEL, font=("Sans", 10, "bold"))
         self.gtree.tag_configure("repo", foreground=C_REPO)
         self.gtree.tag_configure("flatpak", foreground=C_FLATPAK)
         self.gtree.tag_configure("aur", foreground=C_AUR)
@@ -2423,9 +2375,9 @@ class App(tk.Tk if tk else object):
 
     def _build_categories(self, p):
         ttk.Label(p, text="Browse by category").grid(row=0, column=0, sticky="w", padx=14, pady=8)
-        for i, (category, picks) in enumerate(CURATED.items()):
+        for i, (category, examples) in enumerate(CATEGORY_EXAMPLES.items()):
             ttk.Button(p, style="Card.TButton",
-                       text=f"{category}  ›\n" + ", ".join(x[0] for x in picks[:3]),
+                       text=f"{category}  ›\n" + examples,
                        command=lambda c=category: self.open_category(c)
                        ).grid(row=1 + i // 2, column=i % 2, sticky="ew", padx=(8, 14) if i % 2 else (14, 0), pady=(0, 8))
         p.grid_columnconfigure(0, weight=1, uniform="cat")
@@ -2492,8 +2444,7 @@ class App(tk.Tk if tk else object):
                                src, self.filter.get())
         self._fill_results(res)
         set_empty(self.gtree_empty, "" if res else "No apps match.")
-        count = sum("header" not in r for r in res)
-        self.g_status.set(" · ".join([f"{count} apps in {self.browse}", *notes]))
+        self.g_status.set(" · ".join([f"{len(res)} apps in {self.browse}", *notes]))
         self.show_get_details()
 
     # -- thread -> UI plumbing -----------------------------------------------
@@ -2838,10 +2789,6 @@ class App(tk.Tk if tk else object):
         self.gtree.delete(*self.gtree.get_children())
         self.results.clear()
         for i, r in enumerate(res):
-            if "header" in r:
-                self.gtree.insert("", "end", iid=f"header{i}", tags=("header",),
-                                  values=(r["header"], "", "", "", "", ""))
-                continue
             iid = f"{i}|{r['source']}|{r['id']}"
             self.results[iid] = r
             tags = ("installed",) if r["installed"] else (r["tag"],)

@@ -22,7 +22,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 - Core system and desktop packages are protected and can't be removed from here.
 
 ### Get apps
-- **Browse by category:** before you search, eight category cards open a list with recommended picks first, then every app in that category from A to Z, with a filter box. The full list comes from the AppStream catalogs of your repos and Flathub. Apps your enabled repos don't have are left out.
+- **Browse by category:** before you search, eight category cards open a list of every app in that category from A to Z, with a filter box. The list comes from the AppStream catalogs of your repos and Flathub. Apps your enabled repos don't have are left out.
 - Search official repos, Flathub and (optionally) the AUR in one place.
 - Every result shows where it comes from and how much to trust it:
 

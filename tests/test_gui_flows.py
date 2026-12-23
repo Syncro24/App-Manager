@@ -291,6 +291,8 @@ def test_category_browse(gui, monkeypatch):
     mod, app = gui
     si = "extra firefox 1.0\nextra dillo 3.0\n"
     apps = [{"key": "dillo", "id": "dillo", "source": "repo", "name": "Dillo", "desc": "Small browser",
+             "category": "Internet"},
+            {"key": "firefox", "id": "firefox", "source": "repo", "name": "Firefox", "desc": "Web browser",
              "category": "Internet"}]
     monkeypatch.setattr(mod, "load_catalog", lambda: (apps, []))
     monkeypatch.setattr(mod, "run", lambda cmd, **kw: type("R", (), {"stdout": si})())
@@ -298,10 +300,10 @@ def test_category_browse(gui, monkeypatch):
     app.get_source.set("All sources")
     app.open_category("Internet")
     app._poll()
-    assert [r["name"] for r in app.results.values()] == ["Firefox", "Zen Browser", "Dillo"]
+    assert [r["name"] for r in app.results.values()] == ["Dillo", "Firefox"]
     app.get_source.set("Official repos")
     app.show_results()
-    assert [r["id"] for r in app.results.values()] == ["firefox", "dillo"]
+    assert [r["id"] for r in app.results.values()] == ["dillo", "firefox"]
     app.filter.set("small")
     app.show_category()
     assert [r["id"] for r in app.results.values()] == ["dillo"]
