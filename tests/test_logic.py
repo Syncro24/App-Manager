@@ -43,7 +43,7 @@ def test_parse_pacman_qi_dates_and_sizes(am):
 
 def test_load_all_filters_hidden_launchers(am, monkeypatch, tmp_path):
     shown = tmp_path / "a.desktop"
-    shown.write_text("[Desktop Entry]\nType=Application\nName=Firefox\nName[de]=X\n")
+    shown.write_text("[Desktop Entry]\nType=Application\nName=Firefox\nName[de]=X\nCategories=Network;WebBrowser;\n")
     hidden = tmp_path / "b.desktop"
     hidden.write_text("[Desktop Entry]\nType=Application\nName=Helper\nNoDisplay=true\n")
 
@@ -62,7 +62,9 @@ def test_load_all_filters_hidden_launchers(am, monkeypatch, tmp_path):
     monkeypatch.setattr(am, "DESKTOP_DIR", tmp_path / "none")
     rows = {r["id"]: r for r in am.load_all()}
     assert rows["firefox"]["is_app"] and rows["firefox"]["name"] == "Firefox"
-    assert not rows["zlib"]["is_app"]
+    assert not rows["zlib"]["is_app"] and rows["zlib"]["category"] == ""
+    assert rows["firefox"]["category"] == "Internet" and rows["firefox"]["desktop_file"] == str(shown)
+    assert rows["org.x.App"]["category"] == "Other"          # Flatpak with no exported launcher here
     assert rows["org.x.App"]["size"] == 1_200_000_000 and rows["org.x.App"]["installation"] == "user"
 
 
@@ -314,3 +316,50 @@ def test_self_install_and_uninstall(am, tmp_path, monkeypatch):
     assert os.access(am.BIN_PATH, os.X_OK) and "Exec=" in am.DESKTOP_PATH.read_text()
     am.uninstall_self()
     assert not am.BIN_PATH.exists() and not am.DESKTOP_PATH.exists() and not am.INSTALL_DIR.exists()
+
+
+def test_main_category(am):
+    c = am.main_category
+    assert c("Network;InstantMessaging;Chat;") == "Internet"
+    assert c("Network;FileTransfer;Game;") == "Games"               # games win over everything
+    assert c("AudioVideo;Player;Video;") == "Media"
+    assert c("Graphics;3DGraphics;") == "Graphics"
+    assert c("Development;IDE;") == "Development"
+    assert c("System;TerminalEmulator;") == "System & Utilities"
+    assert c("") == "Other" and c("Foo;Bar") == "Other"
+    assert set(am.CATEGORY_ORDER) >= {name for name, _ in am.CATEGORY_RULES} and am.CATEGORY_ORDER[-1] == "Other"
+
+
+def test_pacman_app_info_prefers_the_informative_category(am, monkeypatch, tmp_path):
+    a = tmp_path / "a.desktop"
+    a.write_text("[Desktop Entry]\nType=Application\nName=Foo\n")
+    b = tmp_path / "b.desktop"
+    b.write_text("[Desktop Entry]\nType=Application\nName=Foo Editor\nCategories=Development;\n")
+    monkeypatch.setattr(am.glob, "glob", lambda pattern: [str(a), str(b)])
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: Result(f"{a} is owned by foo 1-1\n{b} is owned by foo 1-1\n"))
+    assert am.pacman_app_info()["foo"] == {"name": "Foo", "category": "Development", "desktop_file": str(a)}
+
+
+def test_launch_command(am, monkeypatch):
+    monkeypatch.setattr(am.shutil, "which", lambda name: "/usr/bin/" + name)
+    assert am.launch_command({"source": "flatpak", "id": "org.example.App"}) == ["flatpak", "run", "org.example.App"]
+    assert am.launch_command({"source": "appimage", "id": "/home/u/Applications/X.AppImage"}) == ["/home/u/Applications/X.AppImage"]
+    pacman = {"source": "pacman", "id": "firefox", "desktop_file": "/usr/share/applications/firefox.desktop"}
+    assert am.launch_command(pacman) == ["gio", "launch", "/usr/share/applications/firefox.desktop"]
+    monkeypatch.setattr(am.shutil, "which", lambda name: "/usr/bin/gtk-launch" if name == "gtk-launch" else None)
+    assert am.launch_command(pacman) == ["gtk-launch", "firefox.desktop"]
+    assert am.launch_command({"source": "pacman", "id": "libfoo", "desktop_file": ""}) is None
+
+
+def test_session_sees_flatpak_app_folders(am, monkeypatch, tmp_path):
+    monkeypatch.setattr(am.shutil, "which", lambda name: "/usr/bin/" + name)
+    present = tmp_path / "exports"
+    present.mkdir()
+    monkeypatch.setattr(am, "FLATPAK_EXPORT_DIRS", (present, tmp_path / "missing"))
+    assert not am.session_has_flatpak_dirs({"XDG_DATA_DIRS": "/usr/share"})
+    assert am.session_has_flatpak_dirs({"XDG_DATA_DIRS": f"/usr/share:{present}"})
+    assert not am.session_has_flatpak_dirs({})                      # the default folders don't include it
+    monkeypatch.setattr(am, "FLATPAK_EXPORT_DIRS", (tmp_path / "nothing-here",))
+    assert am.session_has_flatpak_dirs({})                          # no Flatpak folders exist: nothing to warn about
+    monkeypatch.setattr(am.shutil, "which", lambda name: None)
+    assert am.session_has_flatpak_dirs({})                          # Flatpak isn't installed

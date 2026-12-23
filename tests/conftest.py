@@ -72,11 +72,11 @@ class Var:
 class SyncThread:
     """Runs the target immediately, so background work finishes before the test continues."""
 
-    def __init__(self, target=None, daemon=None, **kwargs):
-        self.target = target
+    def __init__(self, target=None, daemon=None, args=(), **kwargs):
+        self.target, self.args = target, args
 
     def start(self):
-        self.target()
+        self.target(*self.args)
 
 
 @pytest.fixture
@@ -107,6 +107,11 @@ def gui(monkeypatch):
     monkeypatch.setattr(mod, "load_config", lambda: {})
     monkeypatch.setattr(mod, "save_config", lambda cfg: None)
     app = mod.App()
-    app.executed = []
-    app.execute = lambda user, root, aur, pk, title: app.executed.append((user, root, aur, pk, title))
+    app.executed, app.plans = [], []
+
+    def fake_execute(user, root, aur, title, plan=None):
+        app.executed.append((user, root, aur, title))
+        app.plans.append(plan)
+
+    app.execute = fake_execute
     return mod, app

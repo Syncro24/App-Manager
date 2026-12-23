@@ -28,21 +28,28 @@ AUR installs additionally need an AUR helper (paru or yay).
 from __future__ import annotations
 
 import fnmatch
+import codecs
 import configparser
+import fcntl
 import glob
 import hashlib
 import json
 import os
+import pty
 import queue
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -52,7 +59,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "App Manager"
-VERSION = "0.5.0"
+VERSION = "0.7.3"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "app-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -92,6 +99,10 @@ C_AUR = "#f2c56e"      # AUR / third-party
 C_BAD = "#f08a96"      # out of date
 THUMB = "#4a5280"     # scrollbar handle
 THUMB_HI = "#7c9cff"  # scrollbar handle when hovered/dragged
+PANEL2 = "#222533"      # disabled buttons
+DISABLED_FG = "#6a708a"
+FLATPAK_EXPORT_DIRS = (Path.home() / ".local/share/flatpak/exports/share",
+                       Path("/var/lib/flatpak/exports/share"))
 
 
 # ----------------------------------------------------------------------------
@@ -100,7 +111,21 @@ THUMB_HI = "#7c9cff"  # scrollbar handle when hovered/dragged
 def run(cmd, **kw):
     """Run a command with a fixed English locale so output is parseable."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
+    if "input" not in kw:
+        kw.setdefault("stdin", subprocess.DEVNULL)  # nothing may sit waiting for an answer
     return subprocess.run(cmd, capture_output=True, text=True, env=env, **kw)
+
+
+def log_error(text: str) -> None:
+    """Append to ~/.cache/app-manager/error.log; logging must never break the app."""
+    print(text, file=sys.stderr)
+    try:
+        path = CACHE_DIR / "app-manager" / "error.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.ctime()} (v{VERSION})\n{text}\n")
+    except OSError:
+        pass
 
 
 def is_protected(pkg: str) -> bool:
@@ -179,9 +204,9 @@ def parse_pacman_qi(text: str) -> list[dict]:
     return pkgs
 
 
-def read_desktop(path: str) -> tuple[str, bool]:
-    """Return (display name, hidden?) of a .desktop file."""
-    name, hidden, in_entry = "", False, False
+def read_desktop(path: str) -> tuple[str, bool, str]:
+    """Return (display name, hidden?, Categories= value) of a .desktop file."""
+    name, cats, hidden, in_entry = "", "", False, False
     try:
         with open(path, encoding="utf-8", errors="ignore") as fh:
             for line in fh:
@@ -193,30 +218,97 @@ def read_desktop(path: str) -> tuple[str, bool]:
                     continue
                 if line.startswith("Name=") and not name:
                     name = line[5:].strip()
+                elif line.startswith("Categories=") and not cats:
+                    cats = line[11:].strip()
                 elif line.lower() in ("nodisplay=true", "hidden=true"):
                     hidden = True
                 elif line.startswith("Type=") and line[5:].strip() != "Application":
                     hidden = True
     except OSError:
         hidden = True
-    return name, hidden
+    return name, hidden, cats
 
 
-def pacman_app_names() -> dict[str, str]:
-    """package -> launcher display name, for packages that ship a visible .desktop file."""
+# the order categories are shown in, and the rules (first match wins) that pick one
+CATEGORY_ORDER = ("Internet", "Media", "Games", "Graphics", "Office", "Development",
+                  "Education & Science", "System & Utilities", "Other")
+CATEGORY_RULES = (
+    ("Games", {"Game"}),
+    ("Development", {"Development", "IDE"}),
+    ("Graphics", {"Graphics"}),
+    ("Office", {"Office"}),
+    ("Media", {"AudioVideo", "Audio", "Video", "Music", "Player", "Recorder"}),
+    ("Internet", {"Network", "WebBrowser", "Email", "Chat", "InstantMessaging",
+                  "FileTransfer", "P2P"}),
+    ("Education & Science", {"Education", "Science"}),
+    ("System & Utilities", {"System", "Settings", "Utility", "Security", "TerminalEmulator",
+                            "Monitor", "Archiving", "PackageManager", "Accessibility"}),
+)
+
+
+def main_category(categories: str) -> str:
+    """Pick one friendly category from a .desktop file's Categories= value."""
+    tags = {t for t in categories.split(";") if t}
+    for name, keys in CATEGORY_RULES:
+        if tags & keys:
+            return name
+    return "Other"
+
+
+def pacman_app_info() -> dict[str, dict]:
+    """package -> {name, category, desktop_file} for packages that ship a visible launcher."""
     files = sorted(glob.glob("/usr/share/applications/*.desktop"))
     if not files:
         return {}
     r = run(["pacman", "-Qo", *files])
-    names: dict[str, str] = {}
+    info: dict[str, dict] = {}
     for line in r.stdout.splitlines():
         m = re.match(r"^(.*) is owned by (\S+) ", line)
         if not m:
             continue
-        name, hidden = read_desktop(m.group(1))
-        if not hidden:
-            names.setdefault(m.group(2), name or m.group(2))
-    return names
+        name, hidden, cats = read_desktop(m.group(1))
+        if hidden:
+            continue
+        pkg, cat = m.group(2), main_category(cats)
+        cur = info.get(pkg)
+        if cur is None:
+            info[pkg] = {"name": name or pkg, "category": cat, "desktop_file": m.group(1)}
+        elif cur["category"] == "Other" and cat != "Other":
+            cur["category"] = cat
+    return info
+
+
+def flatpak_category(app_id: str, installation: str) -> str:
+    base = (Path.home() / ".local/share/flatpak/exports/share/applications"
+            if installation == "user" else Path("/var/lib/flatpak/exports/share/applications"))
+    return main_category(read_desktop(str(base / f"{app_id}.desktop"))[2])
+
+
+def launch_command(row: dict) -> list[str] | None:
+    """How to start an installed app from here (None if we can't)."""
+    if row["source"] == "flatpak":
+        return ["flatpak", "run", row["id"]]
+    if row["source"] == "appimage":
+        return [row["id"]]
+    df = row.get("desktop_file")
+    if df and shutil.which("gio"):
+        return ["gio", "launch", df]
+    if df and shutil.which("gtk-launch"):
+        return ["gtk-launch", os.path.basename(df)]
+    return None
+
+
+def session_has_flatpak_dirs(env=None) -> bool:
+    """Is Flatpak's app folder part of this session's XDG_DATA_DIRS? If not, launchers built
+    from this session's environment won't list Flatpak apps until the next login."""
+    if not shutil.which("flatpak"):
+        return True
+    wanted = [d for d in FLATPAK_EXPORT_DIRS if d.exists()]
+    if not wanted:
+        return True
+    raw = (env if env is not None else os.environ).get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    have = {os.path.normpath(d) for d in raw.split(":") if d}
+    return all(os.path.normpath(str(d)) in have for d in wanted)
 
 
 def load_pacman() -> list[dict]:
@@ -225,13 +317,16 @@ def load_pacman() -> list[dict]:
     r = run(["pacman", "-Qi"])
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "pacman -Qi failed")
-    app_names = pacman_app_names()
+    app_info = pacman_app_info()
     rows = []
     for f in parse_pacman_qi(r.stdout):
         pkg = f["Name"]
+        info = app_info.get(pkg)
         rows.append({
             "source": "pacman", "id": pkg, "installation": "",
-            "name": app_names.get(pkg, pkg), "is_app": pkg in app_names,
+            "name": info["name"] if info else pkg, "is_app": bool(info),
+            "category": info["category"] if info else "",
+            "desktop_file": info["desktop_file"] if info else "",
             "version": f.get("Version", ""), "size": parse_size(f.get("Installed Size", "")),
             "date": parse_date(f.get("Install Date", "")),
             "reason": f.get("Install Reason", ""), "desc": f.get("Description", ""),
@@ -257,6 +352,7 @@ def load_flatpak() -> list[dict]:
         rows.append({
             "source": "flatpak", "id": app_id, "installation": inst.strip() or "system",
             "name": name or app_id, "is_app": True, "version": version,
+            "category": flatpak_category(app_id, inst.strip() or "system"), "desktop_file": "",
             "size": parse_size(size), "date": "", "reason": "", "desc": desc,
             "required_by": "None",
         })
@@ -282,30 +378,18 @@ def save_config(cfg: dict) -> None:
         pass
 
 
-def has_polkit_agent() -> bool:
-    pat = ("polkit-gnome|polkit-kde|hyprpolkitagent|lxqt-policykit|lxpolkit|"
-           "polkit-mate|soteria|polkit-.*agent")
-    if not shutil.which("pgrep"):
-        return False
-    return subprocess.run(["pgrep", "-if", pat], capture_output=True).returncode == 0
+# pkexec must use the system popup; without this flag it may ask for the password as terminal text
+PKEXEC = ["pkexec", "--disable-internal-agent"]
 
+POLKIT_HELP = """The system password popup isn’t available, so the administrator task didn’t run.
 
-def find_terminal() -> list[str] | None:
-    """Return the argv prefix that runs `bash -c SCRIPT` when SCRIPT is appended."""
-    candidates = [os.environ.get("TERMINAL", ""), "kitty", "foot", "alacritty", "wezterm",
-                  "konsole", "gnome-terminal", "xfce4-terminal", "xterm"]
-    for term in candidates:
-        if not term or not shutil.which(term):
-            continue
-        name = os.path.basename(term)
-        if name == "foot":
-            return [term, "bash", "-c"]
-        if name == "wezterm":
-            return [term, "start", "--", "bash", "-c"]
-        if name in ("gnome-terminal", "xfce4-terminal"):
-            return [term, "--", "bash", "-c"]
-        return [term, "-e", "bash", "-c"]
-    return None
+To fix it:
+1. In a terminal, run: pkexec true
+2. If a password window appears, the popup works. Try again.
+3. If not, install an agent. Hyprland: sudo pacman -S hyprpolkitagent
+   then: systemctl --user start hyprpolkitagent
+4. Add that start command to your compositor’s autostart.
+Other desktops: install polkit-gnome or your desktop’s agent."""
 
 
 def flatpak_scope(installation: str) -> tuple[str, bool]:
@@ -320,6 +404,9 @@ def flatpak_scope(installation: str) -> tuple[str, bool]:
 # ----------------------------------------------------------------------------
 # Searching for apps to install
 # ----------------------------------------------------------------------------
+SEARCH_TIMEOUT = 30  # seconds per source
+
+
 def search_terms(query: str) -> list[str]:
     return re.findall(r"[\w.+-]+", query)
 
@@ -352,7 +439,7 @@ def parse_pacman_ss(text: str) -> list[dict]:
 def search_repos(terms: list[str]) -> list[dict]:
     if not shutil.which("pacman") or not terms:
         return []
-    r = run(["pacman", "-Ss", "--", *terms])
+    r = run(["pacman", "-Ss", "--", *terms], timeout=SEARCH_TIMEOUT)
     return parse_pacman_ss(r.stdout)  # exit code 1 simply means "no matches"
 
 
@@ -360,7 +447,7 @@ def search_flathub(terms: list[str]) -> list[dict]:
     if not shutil.which("flatpak") or not terms:
         return []
     r = run(["flatpak", "search", "--columns=application,name,description,version,remotes",
-             " ".join(terms)])
+             " ".join(terms)], timeout=SEARCH_TIMEOUT)
     rows = []
     for line in r.stdout.splitlines():
         parts = line.split("\t")
@@ -630,9 +717,11 @@ def run_smart(path: str, via_pkexec: bool) -> tuple[dict | None, str]:
         return None, "smartmontools is not installed.\n\nInstall it with: sudo pacman -S smartmontools"
     cmd = ["smartctl", "-a", "-j", path]
     if via_pkexec and shutil.which("pkexec"):
-        cmd = ["pkexec", *cmd]
+        cmd = [*PKEXEC, *cmd]
     r = run(cmd)  # smartctl's exit code is a bit mask, so judge by its output instead
     h = parse_smart(r.stdout) if r.stdout.strip() else None
+    if h is None and via_pkexec and r.returncode == 127:
+        return None, POLKIT_HELP
     if h is None:
         return None, (r.stderr.strip() or "No SMART data. Reading it needs root, and some drives "
                       f"(many USB sticks) don't support it.\n\nTry in a terminal: sudo smartctl -a {path}")
@@ -946,13 +1035,257 @@ def load_appimages(desktop_dir=None) -> list[dict]:
         st = p.stat() if p.is_file() else None
         rows.append({
             "source": "appimage", "id": str(p), "desktop": str(f), "installation": "",
-            "name": info["name"], "is_app": True, "version": "",
+            "name": info["name"], "is_app": True, "version": "", "category": "Other",
+            "desktop_file": "",
             "size": st.st_size if st else 0,
             "date": time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)) if st else "",
             "reason": "", "required_by": "None",
             "desc": "AppImage" + ("" if st else " (the file is missing; uninstall to tidy up)"),
         })
     return rows
+
+
+# ----------------------------------------------------------------------------
+# Running jobs inside the app: live progress and an in-app console
+# ----------------------------------------------------------------------------
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>]")
+PAC_FILE_RE = re.compile(
+    r"^(?P<name>\S.*?)\s+(?P<size>[\d.,]+ [KMGT]?i?B)\s+(?P<speed>[\d.,]+ [KMGT]?i?B/s)\s+"
+    r"(?P<eta>[\d:]+)\s+\[[^\]]*\]\s+(?P<pct>\d+)%\s*$")
+PAC_PHASE_RE = re.compile(
+    r"^\(\s*(?P<n>\d+)/\s*(?P<m>\d+)\)\s+(?P<verb>installing|upgrading|reinstalling|downgrading|"
+    r"checking|loading|resolving|retrieving|downloading|analyzing|running)\s*(?P<what>.*?)\s*"
+    r"(?:\[[^\]]*\]\s*\d+%)?\s*$", re.I)
+PAC_STAGE_RE = re.compile(
+    r"^::\s*(Retrieving packages|Processing package changes|Synchronizing package databases)", re.I)
+FP_ROW_RE = re.compile(
+    r"^\s*(?P<n>\d+)\.\s+(?P<id>\S+)\s+(?P<branch>\S+)\s+(?P<op>[iurd])\s+(?P<remote>\S+)\s*"
+    r"(?:[<>]\s*)?(?P<size>[\d.,]+ ?[kKMGT]?i?B)?")
+FP_PROGRESS_RE = re.compile(
+    r"^(?P<verb>Installing|Updating|Uninstalling)(?:\s+(?P<n>\d+)/(?P<m>\d+))?\D*?(?P<pct>\d{1,3})%")
+STAGE_TEXT = {"retrieving packages": "Downloading…", "processing package changes": "Installing…",
+              "synchronizing package databases": "Updating package lists…"}
+PROMPT_RE = re.compile(r"(?i)(\[[yn]/[yn]\]|\([yn]/[yn]\)|password[^\n]*:|passphrase[^\n]*:)\s*$")
+SECRET_RE = re.compile(r"(?i)(password|passphrase)[^\n]*:\s*$")
+INSTALL_PREFIXES = (["pacman", "-S"], ["pacman", "-U"], ["flatpak", "install"])
+AUR_SKIP_REVIEW = {"paru": ["--skipreview"],
+                   "yay": ["--answerclean", "None", "--answerdiff", "None", "--answeredit", "None"]}
+
+
+def parse_progress_line(line: str) -> dict | None:
+    """One line of pacman / Flatpak output -> a progress event (or None)."""
+    m = PAC_FILE_RE.match(line)
+    if m:
+        name = m["name"].strip()
+        total = re.match(r"Total \(\s*(\d+)/\s*(\d+)\)", name)
+        if total:
+            return {"kind": "total", "done": int(total[1]), "count": int(total[2]),
+                    "pct": int(m["pct"]), "speed": m["speed"], "eta": m["eta"]}
+        return {"kind": "file", "name": name, "size": parse_size(m["size"]), "pct": int(m["pct"]),
+                "speed": m["speed"], "eta": m["eta"]}
+    m = PAC_PHASE_RE.match(line)
+    if m:
+        return {"kind": "phase", "n": int(m["n"]), "m": int(m["m"]), "verb": m["verb"].lower(),
+                "what": m["what"]}
+    m = PAC_STAGE_RE.match(line)
+    if m:
+        return {"kind": "stage", "text": STAGE_TEXT[m[1].lower()]}
+    m = FP_ROW_RE.match(line)
+    if m:
+        return {"kind": "fp_item", "id": m["id"], "size": parse_size(m["size"] or "")}
+    m = FP_PROGRESS_RE.match(line)
+    if m:
+        speed = re.search(r"[\d.,]+ [KMGT]?i?B/s", line)
+        return {"kind": "fp_progress", "verb": m["verb"], "pct": min(int(m["pct"]), 100),
+                "n": int(m["n"]) if m["n"] else 0, "m": int(m["m"]) if m["m"] else 0,
+                "speed": speed.group(0) if speed else ""}
+    return None
+
+
+class ProgressParser:
+    """Feed it raw terminal output in any-sized chunks; it returns progress events."""
+
+    def __init__(self):
+        self.buf = ""
+
+    def feed(self, chunk: str) -> list[dict]:
+        self.buf += chunk
+        parts = re.split(r"[\r\n]", self.buf)
+        self.buf = parts.pop()                       # an unfinished line stays for next time
+        events = []
+        for raw in parts:
+            line = ANSI_RE.sub("", raw).strip()
+            ev = parse_progress_line(line) if line else None
+            if ev:
+                events.append(ev)
+        return events
+
+
+def bar_text(pct: int, width: int = 16) -> str:
+    filled = max(0, min(width, round(width * pct / 100)))
+    return "█" * filled + "░" * (width - filled)
+
+
+class ProgressModel:
+    """What is being downloaded, how far along each file is, and the overall picture."""
+
+    def __init__(self, plan=None):
+        self.items: list[dict] = []
+        self.phase, self.overall, self.speed, self.eta = "Preparing…", 0.0, "", ""
+        self._total_pct = None
+        self._fp: list[dict] = []
+        for p in plan or []:
+            self._add(p["name"], p.get("key") or p["name"], p.get("size", 0))
+
+    def _add(self, name, key, size=0):
+        it = {"key": key, "name": name, "size": size, "pct": 0, "state": "Waiting", "dirty": True}
+        self.items.append(it)
+        return it
+
+    def _match(self, printed):
+        p = printed.rstrip(".… ")                   # pacman shortens long names with "..."
+        for it in self.items:
+            if it["key"] == p or it["key"].startswith(p) or p.startswith(it["key"]):
+                return it
+        for it in self.items:
+            if p.startswith(it["name"] + "-"):
+                return it
+        return None
+
+    @staticmethod
+    def _set(it, pct):
+        pct = max(0, min(100, pct))
+        state = "Done ✓" if pct >= 100 else f"{pct}%"
+        if pct != it["pct"] or state != it["state"]:
+            it["pct"], it["state"], it["dirty"] = pct, state, True
+
+    def _recompute(self):
+        if self._total_pct is not None:
+            self.overall = self._total_pct / 100
+            return
+        weight = sum(i["size"] for i in self.items)
+        if weight:
+            self.overall = sum(i["size"] * i["pct"] for i in self.items) / (weight * 100)
+        elif self.items:
+            self.overall = sum(i["pct"] for i in self.items) / (len(self.items) * 100)
+
+    def apply(self, ev: dict) -> bool:
+        kind = ev["kind"]
+        if kind == "stage":
+            self.phase = ev["text"]
+        elif kind == "file":
+            it = self._match(ev["name"]) or self._add(ev["name"].rstrip(".… "), ev["name"], ev["size"])
+            if not it["size"]:
+                it["size"] = ev["size"]
+            self._set(it, ev["pct"])
+            self.speed, self.eta, self.phase = ev["speed"], ev["eta"], "Downloading…"
+            self._recompute()
+        elif kind == "total":
+            self._total_pct = ev["pct"]
+            self.speed, self.eta, self.phase = ev["speed"], ev["eta"], "Downloading…"
+            self._recompute()
+        elif kind == "phase":
+            for it in self.items:
+                self._set(it, 100)                  # downloading is over once pacman moves on
+            self._total_pct = None
+            what = f": {ev['what']}" if ev["what"] else ""
+            self.phase = f"{ev['verb'].capitalize()} {ev['n']} of {ev['m']}{what}"
+            self.overall = (ev["n"] - 1) / max(ev["m"], 1)
+            self.speed = self.eta = ""
+        elif kind == "fp_item":
+            self._fp.append(self._add(ev["id"], ev["id"], ev["size"]))
+        elif kind == "fp_progress":
+            if not self._fp:
+                self._fp.append(self._add("Flatpak package", "flatpak-0", 0))
+            n = ev["n"] or 1
+            m = ev["m"] or len(self._fp)
+            for it in self._fp[:max(n - 1, 0)]:
+                self._set(it, 100)
+            if n - 1 < len(self._fp):
+                self._set(self._fp[n - 1], ev["pct"])
+            self.overall = min(1.0, (n - 1 + ev["pct"] / 100) / max(m, 1))
+            self.phase = f"{ev['verb']} {n} of {m}…"
+            self.speed, self.eta = ev["speed"], ""
+        else:
+            return False
+        return True
+
+    def finish(self, ok: bool):
+        self.speed = self.eta = ""
+        if ok:
+            for it in self.items:
+                self._set(it, 100)
+            self.overall = 1.0
+        self.phase = "Done" if ok else "Finished with errors"
+
+    def stats_text(self) -> str:
+        bits = []
+        if self.items:
+            done = sum(1 for i in self.items if i["pct"] >= 100)
+            bits.append(f"{done} of {len(self.items)} files")
+        if self.speed:
+            bits.append(self.speed)
+        if self.eta:
+            bits.append(f"{self.eta} left")
+        return " · ".join(bits)
+
+
+def run_streaming(cmd, on_text, on_start=None) -> int:
+    """Run cmd on a pseudo-terminal, so tools print live progress and can ask questions (like a
+    password) right here instead of in a separate terminal window.
+    on_text(chunk) gets the output; on_start(send) gets a function that types text into the
+    program, and later on_start(None) when it has ended."""
+    env = dict(os.environ, LC_ALL="C", LANG="C", TERM="xterm", PAGER="cat", GIT_PAGER="cat")
+    try:
+        master, slave = pty.openpty()
+    except OSError as exc:
+        on_text(f"{exc}\n")
+        return 1
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
+        proc = subprocess.Popen(
+            cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+            start_new_session=True,
+            # make the pty the program's own terminal, so sudo and pkexec can ask for a password
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    except OSError as exc:
+        os.close(master)
+        os.close(slave)
+        on_text(f"{exc}\n")
+        return 1
+    os.close(slave)
+    if on_start:
+        on_start(lambda text: os.write(master, text.encode()))
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    try:
+        while True:
+            try:
+                data = os.read(master, 4096)
+            except OSError:                          # the program ended
+                break
+            if not data:
+                break
+            on_text(decoder.decode(data))
+    finally:
+        os.close(master)
+        if on_start:
+            on_start(None)
+    return proc.wait()
+
+
+def root_script(cmds: list[list[str]]) -> str:
+    """One shell script that runs several admin commands, so the password is asked only once."""
+    parts = ["rc=0"]
+    for c in cmds:
+        parts.append("echo " + shlex.quote("$ " + shlex.join(c)))
+        parts.append(shlex.join(c) + " || rc=$?")
+    parts.append('exit "$rc"')
+    return "; ".join(parts)
+
+
+def wants_progress(user_cmds, root_cmds, aur_cmds, plan) -> bool:
+    """Show the download progress view when something is being installed."""
+    return bool(plan or aur_cmds or any(c[:2] in INSTALL_PREFIXES for c in user_cmds + root_cmds))
 
 
 # ----------------------------------------------------------------------------
@@ -1012,33 +1345,49 @@ def setup_style(root) -> None:
                 padding=(8, 6), font=("Sans", 9, "bold"))
     s.map("Treeview.Heading", background=[("active", PANEL)])
     s.map("Treeview", background=[("selected", SEL)], foreground=[("selected", FG)])
-    s.configure("TEntry", fieldbackground=PANEL, foreground=FG, insertcolor=FG, padding=6)
+    s.configure("TEntry", fieldbackground=PANEL, foreground=FG, insertcolor=FG, padding=7,
+                bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL, borderwidth=1)
+    s.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)],
+          darkcolor=[("focus", ACCENT)])
     s.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=FG,
-                arrowcolor=FG, padding=5)
+                arrowcolor=SOFT, padding=6, bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL)
     s.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", FG)],
-          selectbackground=[("readonly", PANEL)], selectforeground=[("readonly", FG)])
-    s.configure("TButton", background=PANEL, foreground=FG, padding=(12, 6), borderwidth=0)
-    s.map("TButton", background=[("active", SEL), ("disabled", BG)],
-          foreground=[("disabled", MUTED)])
-    s.configure("Tab.TButton", background=PANEL, foreground=SOFT, padding=(18, 7))
-    s.configure("TabOn.TButton", background=SEL, foreground=FG, padding=(18, 7),
-                font=("Sans", 10, "bold"))
-    s.map("Tab.TButton", background=[("active", SEL)])
-    s.map("TabOn.TButton", background=[("active", SEL)])
+          selectbackground=[("readonly", PANEL)], selectforeground=[("readonly", FG)],
+          bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)],
+          darkcolor=[("focus", ACCENT)], arrowcolor=[("active", FG)], background=[("active", SEL)])
+    s.configure("TButton", background=PANEL, foreground=FG, padding=(14, 7), borderwidth=1,
+                bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL, focuscolor=PANEL,
+                relief="flat")
+    s.map("TButton", background=[("pressed", THUMB), ("active", SEL), ("disabled", PANEL2)],
+          foreground=[("disabled", DISABLED_FG)], bordercolor=[("focus", ACCENT)],
+          lightcolor=[("focus", ACCENT)], darkcolor=[("focus", ACCENT)])
     s.configure("Nav.TButton", background=PANEL, foreground=SOFT, anchor="w", padding=(14, 10))
     s.configure("NavOn.TButton", background=SEL, foreground=FG, anchor="w", padding=(14, 10),
                 font=("Sans", 10, "bold"))
     s.map("Nav.TButton", background=[("active", SEL)])
     s.map("NavOn.TButton", background=[("active", SEL)])
+    s.configure("Chip.TButton", background=PANEL, foreground=SOFT, padding=(12, 5))
+    s.configure("ChipOn.TButton", background=ACCENT, foreground=BG, padding=(12, 5),
+                font=("Sans", 10, "bold"))
+    s.map("Chip.TButton", background=[("active", SEL)])
+    s.map("ChipOn.TButton", background=[("active", "#9bb4ff")], foreground=[("active", BG)])
+    s.configure("Icon.TButton", background=PANEL, foreground=SOFT, padding=(7, 4))
     s.configure("Danger.TButton", background=DANGER, foreground="#ffffff",
                 font=("Sans", 10, "bold"))
-    s.map("Danger.TButton", background=[("active", "#e0566b"), ("disabled", PANEL)],
-          foreground=[("disabled", MUTED)])
+    s.map("Danger.TButton", background=[("pressed", "#b23548"), ("active", "#e0566b"),
+                                        ("disabled", PANEL2)],
+          foreground=[("disabled", DISABLED_FG)])
     s.configure("Accent.TButton", background=ACCENT, foreground=BG, font=("Sans", 10, "bold"))
-    s.map("Accent.TButton", background=[("active", "#9bb4ff"), ("disabled", PANEL)],
-          foreground=[("disabled", MUTED)])
-    s.configure("TCheckbutton", background=BG, foreground=FG)
-    s.map("TCheckbutton", background=[("active", BG)])
+    s.map("Accent.TButton", background=[("pressed", "#5f7fd9"), ("active", "#9bb4ff"),
+                                        ("disabled", PANEL2)],
+          foreground=[("disabled", DISABLED_FG), ("active", BG)])
+    s.configure("TCheckbutton", background=BG, foreground=FG, indicatorbackground=PANEL,
+                indicatorforeground=BG, upperbordercolor=MUTED, lowerbordercolor=MUTED,
+                focuscolor=BG, padding=2)
+    s.map("TCheckbutton", background=[("active", BG)],
+          indicatorbackground=[("selected", ACCENT), ("pressed", SEL)],
+          upperbordercolor=[("selected", ACCENT), ("focus", ACCENT)],
+          lowerbordercolor=[("selected", ACCENT), ("focus", ACCENT)])
     s.configure("TLabel", background=BG, foreground=FG)
     s.configure("Muted.TLabel", background=BG, foreground=MUTED)
     s.layout("Slim.Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {
@@ -1065,8 +1414,7 @@ def make_textbox(parent, **kw):
 class ConfirmDialog(tk.Toplevel if tk else object):
     """Uninstall confirmation: shows exactly what will be removed."""
 
-    def __init__(self, parent, text: str, has_flatpak: bool, pkexec_default: bool,
-                 needs_root: bool):
+    def __init__(self, parent, text: str, has_flatpak: bool, needs_root: bool):
         super().__init__(parent)
         self.title("Confirm uninstall")
         self.configure(bg=BG)
@@ -1074,7 +1422,6 @@ class ConfirmDialog(tk.Toplevel if tk else object):
         self.result = None
         self.delete_data = tk.BooleanVar(value=False)
         self.unused = tk.BooleanVar(value=True)
-        self.use_pkexec = tk.BooleanVar(value=pkexec_default)
 
         ttk.Label(self, text="These will be uninstalled:", font=("Sans", 11, "bold")).pack(
             anchor="w", padx=16, pady=(14, 6))
@@ -1089,11 +1436,8 @@ class ConfirmDialog(tk.Toplevel if tk else object):
             ttk.Checkbutton(self, text="Also remove unused Flatpak runtimes",
                             variable=self.unused).pack(anchor="w", padx=16)
         if needs_root:
-            ttk.Checkbutton(
-                self, variable=self.use_pkexec,
-                text="Ask for my password in a popup (needs a polkit agent).\n"
-                     "Untick to open a terminal and use sudo instead.",
-            ).pack(anchor="w", padx=16, pady=(10, 0))
+            ttk.Label(self, text="Your system will ask for your password.").pack(
+                anchor="w", padx=16, pady=(10, 0))
 
         row = ttk.Frame(self)
         row.pack(fill="x", padx=16, pady=14)
@@ -1101,19 +1445,19 @@ class ConfirmDialog(tk.Toplevel if tk else object):
         ttk.Button(row, text="Uninstall", style="Danger.TButton", command=self._ok).pack(
             side="right", padx=(0, 8))
         self.bind("<Escape>", lambda _e: self.destroy())
+        apply_cursors(self)
         self.grab_set()
         self.focus_set()
 
     def _ok(self):
-        self.result = {"delete_data": self.delete_data.get(), "unused": self.unused.get(),
-                       "pkexec": self.use_pkexec.get()}
+        self.result = {"delete_data": self.delete_data.get(), "unused": self.unused.get()}
         self.destroy()
 
 
 class InstallDialog(tk.Toplevel if tk else object):
     """Install confirmation: what will be fetched, where from, and the AUR safety step."""
 
-    def __init__(self, parent, text: str, needs_root: bool, pkexec_default: bool,
+    def __init__(self, parent, text: str, needs_root: bool,
                  aur_rows: list[dict], view_cb, warn: str | None = None,
                  ack_text: str | None = None):
         super().__init__(parent)
@@ -1121,7 +1465,6 @@ class InstallDialog(tk.Toplevel if tk else object):
         self.configure(bg=BG)
         self.transient(parent)
         self.result = None
-        self.use_pkexec = tk.BooleanVar(value=pkexec_default)
         self.ack = tk.BooleanVar(value=not (aur_rows or ack_text))
 
         ttk.Label(self, text="These will be installed:", font=("Sans", 11, "bold")).pack(
@@ -1148,11 +1491,8 @@ class InstallDialog(tk.Toplevel if tk else object):
             ttk.Checkbutton(self, variable=self.ack, command=self._sync,
                             text=ack_text).pack(anchor="w", padx=16, pady=(8, 0))
         if needs_root:
-            ttk.Checkbutton(
-                self, variable=self.use_pkexec,
-                text="Ask for my password in a popup (needs a polkit agent).\n"
-                     "Untick to open a terminal and use sudo instead.",
-            ).pack(anchor="w", padx=16, pady=(10, 0))
+            ttk.Label(self, text="Your system will ask for your password.").pack(
+                anchor="w", padx=16, pady=(10, 0))
 
         row = ttk.Frame(self)
         row.pack(fill="x", padx=16, pady=14)
@@ -1161,6 +1501,7 @@ class InstallDialog(tk.Toplevel if tk else object):
         self.ok_btn.pack(side="right", padx=(0, 8))
         self._sync()
         self.bind("<Escape>", lambda _e: self.destroy())
+        apply_cursors(self)
         self.grab_set()
         self.focus_set()
 
@@ -1168,33 +1509,194 @@ class InstallDialog(tk.Toplevel if tk else object):
         self.ok_btn.state(["!disabled"] if self.ack.get() else ["disabled"])
 
     def _ok(self):
-        self.result = {"pkexec": self.use_pkexec.get()}
+        self.result = {}
         self.destroy()
 
 
-class LogWindow(tk.Toplevel if tk else object):
-    def __init__(self, parent, title="Working…"):
+class RunWindow(tk.Toplevel if tk else object):
+    """A running job: live download progress, the program's output, and a line to type into
+    (passwords, yes/no questions), so nothing opens in a separate terminal."""
+
+    def __init__(self, parent, title="Working…", plan=None, track=False):
         super().__init__(parent)
         self.title(title)
         self.configure(bg=BG)
-        self.geometry("720x380")
-        self.text = make_textbox(self, font=("Monospace", 9))
-        self.text.pack(fill="both", expand=True, padx=12, pady=(12, 6))
-        self.close_btn = ttk.Button(self, text="Close", command=self.destroy)
-        self.close_btn.pack(anchor="e", padx=12, pady=(0, 12))
-        self.close_btn.state(["disabled"])
+        self.geometry("800x620")
+        self.minsize(640, 440)
+        self.track = track
+        self.model, self.parser = ProgressModel(plan), ProgressParser()
+        self._rows: set = set()
+        self._scheduled = False
+        self._cur = ""
+        self._sender = None
+        self.phase_var = tk.StringVar(value="Working…")
+        self.stats_var = tk.StringVar(value="")
+        if track:
+            tk.Label(self, textvariable=self.phase_var, bg=BG, fg=FG, font=("Sans", 12, "bold"),
+                     anchor="w").pack(fill="x", padx=16, pady=(14, 6))
+            self.bar = UsageBar(self, 0.0, color=ACCENT, height=14, bg=BG)
+            self.bar.pack(fill="x", padx=16)
+            tk.Label(self, textvariable=self.stats_var, bg=BG, fg=MUTED, anchor="w").pack(
+                fill="x", padx=16, pady=(4, 6))
+            frame = ttk.Frame(self)
+            frame.pack(fill="both", expand=True, padx=16)
+            self.tree = ttk.Treeview(frame, columns=("name", "size", "bar", "state"),
+                                     show="headings", height=8, selectmode="none")
+            for cid, title_, width, anchor in (("name", "File", 330, "w"), ("size", "Size", 80, "e"),
+                                               ("bar", "Progress", 170, "w"), ("state", "", 80, "e")):
+                self.tree.heading(cid, text=title_)
+                self.tree.column(cid, width=width, anchor=anchor, stretch=(cid == "name"))
+            sb = AutoScrollbar(frame, command=self.tree.yview)
+            self.tree.configure(yscrollcommand=sb.set)
+            self.tree.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            self.details_btn = ttk.Button(self, text="Show details ▾", command=self._toggle_details)
+            self.details_btn.pack(anchor="w", padx=16, pady=(8, 0))
+        self.log_frame = ttk.Frame(self)
+        self.text = make_textbox(self.log_frame, font=("Monospace", 9), height=10)
+        self.text.pack(fill="both", expand=True)
+        self.text.mark_set("linestart", "1.0")
+        self.text.mark_gravity("linestart", "left")
+        self._details = not track
+        if self._details:
+            self.log_frame.pack(fill="both", expand=True, padx=16, pady=(14, 6))
 
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=16, pady=(6, 4))
+        self.hint_var = tk.StringVar(value="If the program asks something, answer here:")
+        tk.Label(row, textvariable=self.hint_var, bg=BG, fg=MUTED, anchor="w").pack(side="top", fill="x")
+        self.mask_var = tk.BooleanVar(value=False)
+        self.input_var = tk.StringVar(value="")
+        self.entry = ttk.Entry(row, textvariable=self.input_var)
+        self.entry.pack(side="left", fill="x", expand=True, pady=(4, 0))
+        self.entry.bind("<Return>", lambda _e: self._send_entry())
+        self.btn_send = ttk.Button(row, text="Send", command=self._send_entry)
+        self.btn_send.pack(side="left", padx=(8, 0), pady=(4, 0))
+        self.btn_yes = ttk.Button(row, text="Yes", command=lambda: self._send_text("y"))
+        self.btn_yes.pack(side="left", padx=(8, 0), pady=(4, 0))
+        self.btn_no = ttk.Button(row, text="No", command=lambda: self._send_text("n"))
+        self.btn_no.pack(side="left", padx=(8, 0), pady=(4, 0))
+        ttk.Checkbutton(self, text="Hide what I type", variable=self.mask_var,
+                        command=self._apply_mask).pack(anchor="w", padx=16)
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x", padx=16, pady=(6, 14))
+        self.close_btn = ttk.Button(bottom, text="Close", command=self.destroy)
+        self.close_btn.pack(side="right")
+        self.cancel_btn = ttk.Button(bottom, text="Cancel", command=lambda: self._send_raw("\x03"))
+        self.cancel_btn.pack(side="right", padx=(0, 8))
+        self.close_btn.state(["disabled"])
+        self.set_sender(None)
+        apply_cursors(self)
+
+    # -- input line ----------------------------------------------------------
+    def set_sender(self, send):
+        """execute() calls this with a function that types into the running program, or None."""
+        self._sender = send
+        st = ["!disabled"] if send else ["disabled"]
+        for w in (self.entry, self.btn_send, self.btn_yes, self.btn_no, self.cancel_btn):
+            w.state(st)
+
+    def _apply_mask(self):
+        self.entry.configure(show="•" if self.mask_var.get() else "")
+
+    def _send_raw(self, text):
+        if self._sender:
+            self._sender(text)
+
+    def _send_text(self, text):
+        self._send_raw(text + "\n")
+
+    def _send_entry(self):
+        self._send_text(self.input_var.get())
+        self.input_var.set("")
+        self.mask_var.set(False)
+        self._apply_mask()
+
+    # -- output --------------------------------------------------------------
     def write(self, s: str):
-        self.text.insert("end", s)
-        self.text.see("end")
+        if self.track:
+            changed = False
+            for ev in self.parser.feed(s):
+                changed |= self.model.apply(ev)
+            if changed:
+                self._schedule()
+        self._append(s)
+
+    def _append(self, s: str):
+        """Terminal-style output: a carriage return rewrites the current line (progress bars)."""
+        t = self.text
+        for tok in re.split(r"(\r\n|\n|\r)", ANSI_RE.sub("", s)):
+            if tok in ("\n", "\r\n"):
+                self._show_partial()
+                t.insert("end", "\n")
+                t.mark_set("linestart", "end-1c")
+                self._cur = ""
+            elif tok == "\r":
+                self._cur = ""
+            elif tok:
+                self._cur += tok
+        self._show_partial()
+        t.see("end")
+        self._check_prompt()
+
+    def _show_partial(self):
+        self.text.delete("linestart", "end-1c")
+        self.text.insert("end", self._cur)
+
+    def _check_prompt(self):
+        if not self._cur or not PROMPT_RE.search(self._cur):
+            return
+        secret = bool(SECRET_RE.search(self._cur))
+        self.hint_var.set("The program is asking for your password:" if secret
+                          else "The program is asking you a question:")
+        self.mask_var.set(secret)
+        self._apply_mask()
+        self.entry.focus_set()
+        if self.track and not self._details:
+            self._toggle_details()
+
+    def _toggle_details(self):
+        self._details = not self._details
+        if self._details:
+            self.log_frame.pack(fill="both", expand=True, padx=16, pady=(6, 0))
+            self.details_btn.configure(text="Hide details ▴")
+        else:
+            self.log_frame.pack_forget()
+            self.details_btn.configure(text="Show details ▾")
+
+    # -- progress view -------------------------------------------------------
+    def _schedule(self):
+        if not self._scheduled:
+            self._scheduled = True
+            self.after(100, self._tick)
+
+    def _tick(self):
+        self._scheduled = False
+        m = self.model
+        self.phase_var.set(m.phase)
+        self.bar.set(m.overall)
+        self.stats_var.set(m.stats_text())
+        for it in m.items:
+            if it["key"] not in self._rows:
+                self.tree.insert("", "end", iid=it["key"])
+                self._rows.add(it["key"])
+                it["dirty"] = True
+            if it["dirty"]:
+                self.tree.item(it["key"], values=(
+                    it["name"], human(it["size"]) if it["size"] else "", bar_text(it["pct"]),
+                    it["state"]))
+                it["dirty"] = False
 
     def finish(self, ok: bool, terminal: bool = False):
-        if terminal:
-            self.title("Finished")
-            self.write("\nThe terminal was closed. Your app list is being refreshed.\n")
-        else:
-            self.title("Done" if ok else "Finished with errors")
-            self.write("\n✔ Done.\n" if ok else "\n⚠ Something reported an error - see above.\n")
+        self.set_sender(None)
+        self.title("Done" if ok else "Finished with errors")
+        self._append("\n✔ Done.\n" if ok else "\n⚠ Something reported an error - see above.\n")
+        if self.track:
+            self.model.finish(ok)
+            self._tick()
+            if not ok and not self._details:
+                self._toggle_details()
+        self.hint_var.set("Finished.")
         self.close_btn.state(["!disabled"])
 
 
@@ -1386,9 +1888,72 @@ def swatch(parent, color, size=10):
     return tk.Frame(parent, width=size, height=size, bg=color)
 
 
+def apply_cursors(widget):
+    """Give buttons, checkboxes and dropdowns a hand cursor."""
+    try:
+        for child in widget.winfo_children():
+            if child.winfo_class() in ("TButton", "TCheckbutton", "TCombobox"):
+                child.configure(cursor="hand2")
+            apply_cursors(child)
+    except tk.TclError:
+        pass
+
+
+def page_header(parent, title: str, subtitle: str):
+    box = tk.Frame(parent, bg=BG)
+    box.pack(fill="x", padx=14, pady=(14, 0))
+    tk.Label(box, text=title, bg=BG, fg=FG, font=("Sans", 15, "bold"), anchor="w").pack(side="left")
+    tk.Label(box, text=subtitle, bg=BG, fg=MUTED, font=("Sans", 10), anchor="w").pack(
+        side="left", padx=(12, 0), pady=(4, 0))
+    return box
+
+
+def set_empty(label, text: str):
+    """Show (or hide) a centred message on top of an empty list."""
+    if text:
+        label.configure(text=text)
+        label.place(relx=0.5, rely=0.4, anchor="center")
+    else:
+        label.place_forget()
+
+
+class SearchBox(ttk.Frame if ttk else object):
+    """A search field with a placeholder and a clear button."""
+
+    def __init__(self, parent, var, placeholder: str, width: int = 34):
+        super().__init__(parent)
+        self.var = var
+        self.entry = ttk.Entry(self, textvariable=var, width=width)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.clear_btn = ttk.Button(self, text="✕", style="Icon.TButton", width=2,
+                                    command=self.clear)
+        self.hint = tk.Label(self.entry, text=placeholder, fg=MUTED, bg=PANEL, cursor="xterm")
+        self.hint.bind("<Button-1>", lambda _e: self.entry.focus_set())
+        self._clear_shown = False
+        var.trace_add("write", lambda *_: self._sync())
+        self._sync()
+
+    def _sync(self):
+        if self.var.get():
+            self.hint.place_forget()
+            if not self._clear_shown:
+                self.clear_btn.pack(side="left", padx=(4, 0))
+                self._clear_shown = True
+        else:
+            self.hint.place(x=10, rely=0.5, anchor="w")
+            if self._clear_shown:
+                self.clear_btn.pack_forget()
+                self._clear_shown = False
+
+    def clear(self):
+        self.var.set("")
+        self.entry.focus_set()
+
+
 COLUMNS = (
-    ("name", "Name", 260, "w"),
-    ("id", "Package", 190, "w"),
+    ("name", "Name", 230, "w"),
+    ("id", "Package", 170, "w"),
+    ("category", "Category", 130, "w"),
     ("version", "Version", 110, "w"),
     ("size", "Size", 90, "e"),
     ("date", "Installed", 100, "w"),
@@ -1397,6 +1962,7 @@ COLUMNS = (
 SORT_KEYS = {
     "name": lambda r: r["name"].lower(),
     "id": lambda r: r["id"].lower(),
+    "category": lambda r: (r.get("category") or "~", r["name"].lower()),
     "version": lambda r: r["version"],
     "size": lambda r: r["size"],
     "date": lambda r: r["date"],
@@ -1425,6 +1991,7 @@ class App(tk.Tk if tk else object):
         self.jobs: queue.Queue = queue.Queue()
         self.mode = "installed"
         self.search_token = 0
+        self.searching = None           # (query, use_aur) while a search is running
         self.raw_search = None          # (query, repo, flatpak, aur, errors, aur_used)
         self.results: dict[str, dict] = {}
         self.drives: list[dict] = []
@@ -1470,6 +2037,7 @@ class App(tk.Tk if tk else object):
         self.side_bar.pack(fill="x", pady=(4, 0))
         body = ttk.Frame(self)
         body.pack(side="left", fill="both", expand=True)
+        self._build_banner(body)
         self.page_installed = ttk.Frame(body)
         self.page_get = ttk.Frame(body)
         self.page_file = ttk.Frame(body)
@@ -1479,6 +2047,36 @@ class App(tk.Tk if tk else object):
         self._build_file(self.page_file)
         self._build_storage(self.page_storage)
         self.set_mode("installed")
+        apply_cursors(self)
+        self._update_banner()
+
+    def _build_banner(self, body):
+        self.banner_slot = tk.Frame(body, bg=BG)
+        self.banner_slot.pack(fill="x")
+        self.banner = tk.Frame(self.banner_slot, bg="#3a2f17")
+        tk.Label(self.banner, bg="#3a2f17", fg=C_AUR, justify="left", anchor="w", wraplength=760,
+                 text="Flatpak apps may not show in your launcher yet. This session doesn't "
+                      "include Flatpak's app folders (XDG_DATA_DIRS), which usually just means "
+                      "you need to log out and back in once. Until then, start them with "
+                      "Launch on the Installed tab.").pack(side="left", fill="x", expand=True,
+                                                           padx=14, pady=10)
+        ttk.Button(self.banner, text="Dismiss", command=self._dismiss_banner).pack(
+            side="right", padx=14)
+        self._banner_shown = False
+
+    def _update_banner(self):
+        show = not self.cfg.get("hide_flatpak_banner") and not session_has_flatpak_dirs()
+        if show and not self._banner_shown:
+            self.banner.pack(fill="x")
+            self._banner_shown = True
+        elif not show and self._banner_shown:
+            self.banner.pack_forget()
+            self._banner_shown = False
+
+    def _dismiss_banner(self):
+        self.cfg["hide_flatpak_banner"] = True
+        save_config(self.cfg)
+        self._update_banner()
 
     def set_mode(self, mode: str):
         self.mode = mode
@@ -1505,24 +2103,31 @@ class App(tk.Tk if tk else object):
         return self.search_entry if self.mode == "installed" else self.get_entry
 
     def _build_installed(self, p):
+        page_header(p, "Installed", "Apps on this computer")
         top = ttk.Frame(p)
         top.pack(fill="x", padx=14, pady=(10, 8))
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_: self.refresh_table())
-        self.search_entry = ttk.Entry(top, textvariable=self.search, width=34)
-        self.search_entry.pack(side="left")
+        box = SearchBox(top, self.search, "Search installed apps…")
+        box.pack(side="left")
+        self.search_entry = box.entry
         self.search_entry.bind("<Escape>", lambda _e: self.search.set(""))
         self.view = tk.StringVar(value="Apps")
         self.source = tk.StringVar(value="All sources")
+        self.cat = tk.StringVar(value="All")
         for var, values, width in ((self.view, ("Apps", "All packages"), 13),
                                    (self.source, ("All sources", "Native (pacman)", "Flatpak", "AppImage"), 15)):
             cb = ttk.Combobox(top, textvariable=var, values=values, state="readonly", width=width)
             cb.pack(side="left", padx=(8, 0))
             cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh_table())
         ttk.Button(top, text="Refresh (F5)", command=self.reload).pack(side="right")
+        self.chip_frame = ttk.Frame(p)
+        self.chip_frame.pack(fill="x", padx=14, pady=(0, 8))
+        self._chips_shown, self._chips_key = True, None
 
         mid = ttk.Frame(p)
         mid.pack(fill="both", expand=True, padx=14)
+        self._inst_mid = mid
         self.tree = ttk.Treeview(mid, columns=[c[0] for c in COLUMNS], show="headings",
                                  selectmode="extended")
         for cid, title, width, anchor in COLUMNS:
@@ -1532,8 +2137,10 @@ class App(tk.Tk if tk else object):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self.tree_empty = tk.Label(self.tree, text="", bg=PANEL, fg=MUTED, font=("Sans", 11))
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self.show_details())
         self.tree.bind("<Delete>", lambda _e: self.uninstall())
+        self.tree.bind("<Return>", lambda _e: self.launch_selected())
 
         self.details = make_textbox(p, height=7, state="disabled")
         self.details.pack(fill="x", padx=14, pady=(8, 0))
@@ -1545,14 +2152,19 @@ class App(tk.Tk if tk else object):
         self.btn_remove = ttk.Button(bottom, text="Uninstall", style="Danger.TButton",
                                      command=self.uninstall)
         self.btn_remove.pack(side="right")
+        self.btn_launch = ttk.Button(bottom, text="Launch", command=self.launch_selected)
+        self.btn_launch.pack(side="right", padx=(0, 8))
         self.btn_remove.state(["disabled"])
+        self.btn_launch.state(["disabled"])
 
     def _build_get(self, p):
+        page_header(p, "Get apps", "Find and install apps")
         top = ttk.Frame(p)
         top.pack(fill="x", padx=14, pady=(10, 8))
         self.q = tk.StringVar()
-        self.get_entry = ttk.Entry(top, textvariable=self.q, width=34)
-        self.get_entry.pack(side="left")
+        box = SearchBox(top, self.q, "Search for apps to install…")
+        box.pack(side="left")
+        self.get_entry = box.entry
         self.get_entry.bind("<Return>", lambda _e: self.do_search())
         self.get_entry.bind("<Escape>", lambda _e: self.q.set(""))
         self.get_source = tk.StringVar(value="All sources")
@@ -1581,6 +2193,8 @@ class App(tk.Tk if tk else object):
         self.gtree.tag_configure("aur", foreground=C_AUR)
         self.gtree.tag_configure("aurstale", foreground=C_BAD)
         self.gtree.tag_configure("installed", foreground=MUTED)
+        self.gtree_empty = tk.Label(self.gtree, text="", bg=PANEL, fg=MUTED, font=("Sans", 11))
+        set_empty(self.gtree_empty, "Type a name above and press Enter to search.")
         self.gtree.bind("<<TreeviewSelect>>", lambda _e: self.show_get_details())
         self.gtree.bind("<Return>", lambda _e: self.install_selected())
 
@@ -1606,10 +2220,15 @@ class App(tk.Tk if tk else object):
     def _poll(self):
         try:
             while True:
-                self.jobs.get_nowait()()
+                job = self.jobs.get_nowait()
+                try:
+                    job()
+                except Exception:  # noqa: BLE001 - one failed update must not stop the rest
+                    log_error(traceback.format_exc())
         except queue.Empty:
             pass
-        self.after(100, self._poll)
+        finally:
+            self.after(100, self._poll)
 
     # -- installed: data -----------------------------------------------------
     def reload(self):
@@ -1630,13 +2249,14 @@ class App(tk.Tk if tk else object):
         self.rows = rows
         self.refresh_table()
         self.update_sidebar_disk()
+        self._update_banner()
         if self.raw_search:
             self.show_results()  # refresh "Installed ✓" marks
 
     def installed_ids(self) -> set[str]:
         return {r["id"] for r in self.rows}
 
-    def visible_rows(self) -> list[dict]:
+    def visible_rows(self, ignore_category: bool = False) -> list[dict]:
         q = self.search.get().strip().lower()
         apps_only = self.view.get() == "Apps"
         src = self.source.get()
@@ -1650,6 +2270,9 @@ class App(tk.Tk if tk else object):
                 continue
             if src == "AppImage" and r["source"] != "appimage":
                 continue
+            if (not ignore_category and apps_only and self.cat.get() != "All"
+                    and r.get("category", "") != self.cat.get()):
+                continue
             if q and q not in f'{r["name"]} {r["id"]} {r["desc"]}'.lower():
                 continue
             out.append(r)
@@ -1660,20 +2283,76 @@ class App(tk.Tk if tk else object):
         keep = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
         self.by_iid.clear()
+        if self.view.get() == "Apps":
+            base = self.visible_rows(ignore_category=True)
+            counts = Counter(r.get("category") or "Other" for r in base)
+            if self.cat.get() != "All" and not counts.get(self.cat.get()):
+                self.cat.set("All")
+            self._render_chips(len(base), counts)
+        else:
+            self._hide_chips()
         rows = self.visible_rows()
         for r in rows:
             iid = f'{r["source"]}|{r["installation"]}|{r["id"]}'
             self.by_iid[iid] = r
             self.tree.insert("", "end", iid=iid, values=(
-                r["name"], r["id"], r["version"], human(r["size"]) if r["size"] else "",
-                r["date"] or "—", {"flatpak": "Flatpak", "appimage": "AppImage"}.get(
-                    r["source"], "pacman")))
+                r["name"], r["id"], r.get("category", ""), r["version"],
+                human(r["size"]) if r["size"] else "", r["date"] or "—",
+                {"flatpak": "Flatpak", "appimage": "AppImage"}.get(r["source"], "pacman")))
         still = [i for i in keep if i in self.by_iid]
         if still:
             self.tree.selection_set(still)
         total = sum(r["size"] for r in rows)
         self.status.set(f"{len(rows)} items · {human(total)}")
+        q = self.search.get().strip()
+        set_empty(self.tree_empty, "" if rows else (f"No apps match “{q}”." if q
+                                                   else "Nothing to show here."))
         self.show_details()
+
+    def _render_chips(self, total, counts):
+        names = ["All"] + [c for c in CATEGORY_ORDER if counts.get(c)]
+        key = (tuple((n, total if n == "All" else counts[n]) for n in names), self.cat.get())
+        if not self._chips_shown:
+            self.chip_frame.pack(fill="x", padx=14, pady=(0, 8), before=self._inst_mid)
+            self._chips_shown = True
+        if key == self._chips_key:
+            return
+        self._chips_key = key
+        for w in self.chip_frame.winfo_children():
+            w.destroy()
+        for n in names:
+            count = total if n == "All" else counts[n]
+            b = ttk.Button(self.chip_frame, text=f"{n}  {count}",
+                           style="ChipOn.TButton" if n == self.cat.get() else "Chip.TButton",
+                           command=lambda n=n: self._pick_category(n))
+            b.pack(side="left", padx=(0, 6))
+            b.configure(cursor="hand2")
+
+    def _hide_chips(self):
+        if self._chips_shown:
+            self.chip_frame.pack_forget()
+            self._chips_shown = False
+            self._chips_key = None
+
+    def _pick_category(self, name):
+        self.cat.set(name)
+        self.after_idle(self.refresh_table)  # not inside the button's own click handler
+
+    def launch_selected(self):
+        sel = [self.by_iid[i] for i in self.tree.selection() if i in self.by_iid]
+        if len(sel) != 1:
+            return
+        cmd = launch_command(sel[0])
+        if not cmd:
+            messagebox.showinfo(APP_NAME, "App Manager can't start this one. Use your launcher.")
+            return
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Couldn't start it: {exc}")
+            return
+        self.status.set(f"Starting {sel[0]['name']}…")
 
     def sort_by(self, col):
         self.sort_rev = (not self.sort_rev) if col == self.sort_col else (col == "size")
@@ -1694,7 +2373,8 @@ class App(tk.Tk if tk else object):
             t.insert("end", f"{r['name']}   ({r['id']} {r['version']})\n")
             if r["desc"]:
                 t.insert("end", f"{r['desc']}\n")
-            t.insert("end", f"\nSize: {human(r['size']) if r['size'] else 'unknown'}")
+            extra = f"Category: {r['category']}   ·   " if r.get("category") else ""
+            t.insert("end", f"\n{extra}Size: {human(r['size']) if r['size'] else 'unknown'}")
             if r["source"] == "pacman":
                 t.insert("end", f"   ·   Installed: {r['date']}   ·   {r['reason']}")
                 if r["required_by"] not in ("None", ""):
@@ -1708,6 +2388,8 @@ class App(tk.Tk if tk else object):
                 t.insert("end", f"   ·   Flatpak ({r['installation']})")
         t.configure(state="disabled")
         self.btn_remove.state(["!disabled"] if sel else ["disabled"])
+        can_launch = len(sel) == 1 and sel[0].get("is_app") and launch_command(sel[0]) is not None
+        self.btn_launch.state(["!disabled"] if can_launch else ["disabled"])
 
     # -- installed: uninstall ------------------------------------------------
     def uninstall(self):
@@ -1722,7 +2404,7 @@ class App(tk.Tk if tk else object):
     def confirm_and_remove(self, pac, fps, ais=()):
         targets, note = list(pac), ""
         if pac:
-            r = run(["pacman", "-Rnsp", "--print-format", "%n", "--", *pac])
+            r = run(["pacman", "-Rsp", "--print-format", "%n", "--", *pac])
             if r.returncode == 0:
                 targets = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
             elif "root" not in r.stderr.lower():
@@ -1759,22 +2441,17 @@ class App(tk.Tk if tk else object):
             lines.append("AppImages (the file and its launcher entry are deleted):")
             lines += [f"  • {r['name']} ({r['id']})" for r in ais]
         needs_root = bool(pac) or any(flatpak_scope(r["installation"])[1] for r in fps)
-        default_pkexec = self.cfg.get("use_pkexec", has_polkit_agent())
 
-        dlg = ConfirmDialog(self, "\n".join(lines), bool(fps), default_pkexec, needs_root)
+        dlg = ConfirmDialog(self, "\n".join(lines), bool(fps), needs_root)
         self.wait_window(dlg)
-        if not dlg.result:
+        if dlg.result is None:
             return
-        self.cfg["use_pkexec"] = dlg.result["pkexec"]
-        save_config(self.cfg)
         self.run_uninstall(pac, fps, dlg.result, ais)
 
     def run_uninstall(self, pac, fps, opts, ais=()):
-        use_pkexec = opts["pkexec"] and bool(shutil.which("pkexec"))
         root_cmds, user_cmds, scopes = [], [], {}
         if pac:
-            root_cmds.append(["pacman", "-Rns"] + (["--noconfirm"] if use_pkexec else [])
-                             + ["--", *pac])
+            root_cmds.append(["pacman", "-Rns", "--noconfirm", "--", *pac])
         for r in fps:
             scope, root = flatpak_scope(r["installation"])
             scopes[scope] = root
@@ -1788,7 +2465,7 @@ class App(tk.Tk if tk else object):
                 (root_cmds if root else user_cmds).append(cmd)
         for r in ais:
             user_cmds.append(["rm", "-f", "--", r["id"], r["desktop"]])
-        self.execute(user_cmds, root_cmds, [], use_pkexec, "Uninstalling…")
+        self.execute(user_cmds, root_cmds, [], "Uninstalling…")
 
     # -- get apps: search ----------------------------------------------------
     def _aur_toggled(self):
@@ -1803,43 +2480,54 @@ class App(tk.Tk if tk else object):
         if not terms:
             self.g_status.set("Type a name and press Enter to search.")
             return
+        use_aur = self.include_aur.get()
+        if self.searching == (query, use_aur):
+            return  # this exact search is already running
+        self.searching = (query, use_aur)
         self.search_token += 1
         tok = self.search_token
-        use_aur = self.include_aur.get()
+        sources = [("repos", search_repos), ("Flathub", search_flathub)]
+        if use_aur:
+            sources.append(("AUR", search_aur))
+        found = {label: [] for label, _fn in sources}
+        errors: list[str] = []
+        pending = [label for label, _fn in sources]
+        self.raw_search = None
+        self.gtree.delete(*self.gtree.get_children())
+        self.results.clear()
+        set_empty(self.gtree_empty, "")
         self.g_status.set(f"Searching for “{query}”…")
 
-        def work():
-            errors, repo, fps, aur = [], [], [], []
-            for label, fn, store in (("repos", search_repos, "repo"),
-                                     ("Flathub", search_flathub, "fp"),
-                                     ("AUR", search_aur, "aur")):
-                if store == "aur" and not use_aur:
-                    continue
-                try:
-                    found = fn(terms)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"{label} unavailable ({exc})")
-                    continue
-                if store == "repo":
-                    repo = found
-                elif store == "fp":
-                    fps = found
-                else:
-                    aur = found
-            self.jobs.put(lambda: self._results_in(tok, (query, repo, fps, aur, errors, use_aur)))
+        def done(label, rows, error):
+            if tok != self.search_token:
+                return  # a newer search is running
+            pending.remove(label)
+            found[label] = rows
+            if error:
+                errors.append(error)
+            if not pending:
+                self.searching = None
+            self.raw_search = (query, found["repos"], found["Flathub"], found.get("AUR", []),
+                               errors, use_aur, pending)
+            self.show_results()
 
-        threading.Thread(target=work, daemon=True).start()
+        def work(label, fn):
+            rows, error = [], ""
+            try:
+                rows = fn(terms)
+            except subprocess.TimeoutExpired:
+                error = f"{label} timed out"
+            except Exception as exc:  # noqa: BLE001
+                error = f"{label} unavailable ({exc})"
+            self.jobs.put(lambda: done(label, rows, error))
 
-    def _results_in(self, tok, raw):
-        if tok != self.search_token:
-            return  # a newer search is running
-        self.raw_search = raw
-        self.show_results()
+        for label, fn in sources:
+            threading.Thread(target=work, args=(label, fn), daemon=True).start()
 
     def show_results(self):
         if not self.raw_search:
             return
-        query, repo, fps, aur, errors, aur_used = self.raw_search
+        query, repo, fps, aur, errors, aur_used, pending = self.raw_search
         res = build_results(query, repo, fps, aur, self.installed_ids())
         src = self.get_source.get()
         if src == "Official repos":
@@ -1847,6 +2535,7 @@ class App(tk.Tk if tk else object):
         elif src == "Flathub":
             res = [r for r in res if r["source"] == "flatpak"]
         res = res[:80]
+        keep = {(r["source"], r["id"]) for r in self.selected_results()}
         self.gtree.delete(*self.gtree.get_children())
         self.results.clear()
         for i, r in enumerate(res):
@@ -1857,7 +2546,14 @@ class App(tk.Tk if tk else object):
             self.gtree.insert("", "end", iid=iid, tags=tags, values=(
                 r["name"], desc, r["label"], r["version"], r["trust"],
                 "Installed ✓" if r["installed"] else "Install"))
+        again = [i for i, r in self.results.items() if (r["source"], r["id"]) in keep]
+        if again:
+            self.gtree.selection_set(again)
+        set_empty(self.gtree_empty, "" if res or pending else f"No results for “{query}”. Try another name"
+                  + ("." if aur_used else ", or tick Include AUR."))
         msg = f"{len(res)} results for “{query}”" + (" · AUR included" if aur_used else "")
+        if pending:
+            msg += f" · still searching {', '.join(pending)}…"
         if errors:
             msg += " · " + "; ".join(errors)
         self.g_status.set(msg)
@@ -1947,7 +2643,7 @@ class App(tk.Tk if tk else object):
                               "and none was found.\n\nOn CachyOS: sudo pacman -S paru")
                 return
 
-        lines, needs_root = [], False
+        lines, needs_root, plan = [], False, []
         if repo:
             names = [r["id"] for r in repo]
             ok, entries, err = preview_repo_install(names)
@@ -1958,6 +2654,7 @@ class App(tk.Tk if tk else object):
             lines.append("Packages from repositories (pacman):")
             lines += [f"  • {r['id']}   [{r['label']}]" for r in repo]
             if ok:
+                plan = [{"name": n, "key": f"{n}-{v}", "size": sz} for n, v, sz in entries]
                 extra = [e for e in entries if e[0] not in names]
                 if extra:
                     lines.append(f"  + {len(extra)} required dependencies:")
@@ -1981,32 +2678,30 @@ class App(tk.Tk if tk else object):
                 lines.append("")
             lines.append(f"From the AUR (community scripts, built with {helper}):")
             lines += [f"  • {r['id']}   {r['trust']}" for r in aur]
-            lines.append("  A terminal will open for the build, your password and any prompts.")
+            lines.append("  The build runs inside App Manager and may show the password popup.")
 
-        default_pkexec = self.cfg.get("use_pkexec", has_polkit_agent())
-        dlg = InstallDialog(self, "\n".join(lines), needs_root, default_pkexec, aur,
+        dlg = InstallDialog(self, "\n".join(lines), needs_root, aur,
                             self.view_pkgbuilds)
         self.wait_window(dlg)
-        if not dlg.result:
+        if dlg.result is None:
             return
-        self.cfg["use_pkexec"] = dlg.result["pkexec"]
-        save_config(self.cfg)
 
-        use_pkexec = dlg.result["pkexec"] and bool(shutil.which("pkexec"))
         root_cmds, user_cmds, aur_cmds = [], [], []
         if repo:
-            root_cmds.append(["pacman", "-S", "--needed"]
-                             + (["--noconfirm"] if use_pkexec else []) + ["--", *names])
+            root_cmds.append(["pacman", "-S", "--needed", "--noconfirm", "--", *names])
         for r in fps:
             scope, root = flatpak_remote_scope(r["remote"])
             cmd = ["flatpak", "install", scope, "-y", "--noninteractive", r["remote"], r["id"]]
             (root_cmds if root else user_cmds).append(cmd)
         if aur:
-            aur_cmds.append([helper, "-S", "--needed", "--", *[r["id"] for r in aur]])
-        self.execute(user_cmds, root_cmds, aur_cmds, use_pkexec, "Installing…")
+            aur_cmds.append([helper, "-S", "--needed", "--sudo", "pkexec",
+                             "--sudoflags=--disable-internal-agent", *AUR_SKIP_REVIEW.get(helper, []), "--",
+                             *[r["id"] for r in aur]])
+        self.execute(user_cmds, root_cmds, aur_cmds, "Installing…", plan=plan)
 
     # -- from file -----------------------------------------------------------
     def _build_file(self, p):
+        page_header(p, "From file", "Install something you downloaded")
         top = ttk.Frame(p)
         top.pack(fill="x", padx=14, pady=(10, 8))
         ttk.Button(top, text="Choose a file…", style="Accent.TButton",
@@ -2030,6 +2725,8 @@ class App(tk.Tk if tk else object):
         sb.pack(side="right", fill="y")
         self.ftree.bind("<<TreeviewSelect>>", lambda _e: self.show_file_details())
         self.ftree.bind("<Return>", lambda _e: self.install_file())
+        self.ftree_empty = tk.Label(self.ftree, text="", bg=PANEL, fg=MUTED, font=("Sans", 11),
+                                    justify="center")
 
         self.fdetails = make_textbox(p, height=9, state="disabled")
         self.fdetails.tag_configure("bold", font=("Sans", 11, "bold"))
@@ -2075,6 +2772,7 @@ class App(tk.Tk if tk else object):
         still = [i for i in keep if i in self.file_rows]
         if still:
             self.ftree.selection_set(still)
+        set_empty(self.ftree_empty, "" if self.file_rows else "Nothing installable found in your Downloads folder.\nUse “Choose a file…” to pick one.")
         n = len(self.file_rows)
         self.f_status.set(f"{n} file{'s' if n != 1 else ''} found" if n
                           else "Nothing installable found. Use “Choose a file…”.")
@@ -2161,7 +2859,6 @@ class App(tk.Tk if tk else object):
         if not r or r["kind"] not in INSTALLABLE_KINDS:
             return
         kind, path = r["kind"], r["path"]
-        default_pkexec = self.cfg.get("use_pkexec", has_polkit_agent())
         info = [t for t, st in (self.file_info.get(path) or []) if st != "warn" and
                 not t.startswith(("SHA-256", "Downloaded"))]
         if kind == "appimage":
@@ -2179,15 +2876,11 @@ class App(tk.Tk if tk else object):
             lines = [f"Flatpak file: {r['name']}"] + info[:2]
             warn = "This installs software from the source named in the file."
             needs_root = False
-        dlg = InstallDialog(self, "\n".join(lines), needs_root, default_pkexec, [], None,
+        dlg = InstallDialog(self, "\n".join(lines), needs_root, [], None,
                             warn=warn, ack_text="I trust where this file came from")
         self.wait_window(dlg)
-        if not dlg.result:
+        if dlg.result is None:
             return
-        if needs_root:
-            self.cfg["use_pkexec"] = dlg.result["pkexec"]
-            save_config(self.cfg)
-        use_pkexec = bool(needs_root and dlg.result["pkexec"] and shutil.which("pkexec"))
         if kind == "appimage":
             self.f_status.set("Installing…")
 
@@ -2202,8 +2895,8 @@ class App(tk.Tk if tk else object):
 
             threading.Thread(target=work, daemon=True).start()
         elif kind == "pacman":
-            cmd = ["pacman", "-U"] + (["--noconfirm"] if use_pkexec else []) + ["--", path]
-            self.execute([], [cmd], [], use_pkexec, "Installing…")
+            cmd = ["pacman", "-U", "--noconfirm", "--", path]
+            self.execute([], [cmd], [], "Installing…")
         else:
             flag = "--from" if kind == "flatpakref" else "--bundle"
             self.execute([["flatpak", "install", "--user", "-y", "--noninteractive", flag, path]],
@@ -2222,6 +2915,7 @@ class App(tk.Tk if tk else object):
 
     # -- storage -------------------------------------------------------------
     def _build_storage(self, p):
+        page_header(p, "Storage", "Drives and disk space")
         self.sscroll = ScrollFrame(p)
         self.sscroll.pack(fill="both", expand=True, padx=14, pady=(10, 0))
         body = self.sscroll.inner
@@ -2323,6 +3017,7 @@ class App(tk.Tk if tk else object):
             text=f"Clean safe items ({human(ssz)})" if ssz
             else "Clean safe items" if safe else "Nothing to clean right now")
         self.btn_clean_safe.state(["!disabled"] if safe else ["disabled"])
+        apply_cursors(self.reclaim_rows)
 
     def _clean_cmds(self, iid):
         user, root = [], []
@@ -2347,9 +3042,7 @@ class App(tk.Tk if tk else object):
             u, r = self._clean_cmds(it["id"])
             user += u
             root += r
-        use_pkexec = bool(self.cfg.get("use_pkexec", has_polkit_agent())
-                          and shutil.which("pkexec"))
-        self.execute(user, root, [], use_pkexec, "Cleaning…")
+        self.execute(user, root, [], "Cleaning…")
 
     def reclaim_action(self, it):
         iid = it["id"]
@@ -2401,6 +3094,7 @@ class App(tk.Tk if tk else object):
                 fill="x")
         for d in self.drives:
             self._drive_card(d)
+        apply_cursors(self.drives_frame)
 
     def _drive_card(self, d):
         card = tk.Frame(self.drives_frame, bg=PANEL)
@@ -2545,7 +3239,7 @@ class App(tk.Tk if tk else object):
     def check_health(self, d):
         self.health[d["path"]] = "checking"
         self.render_drives()
-        via = bool(self.cfg.get("use_pkexec", has_polkit_agent()))
+        via = True
 
         def work():
             h, err = run_smart(d["path"], via)
@@ -2571,56 +3265,47 @@ class App(tk.Tk if tk else object):
                       "  sudo pacman -S gnome-disk-utility\n  sudo pacman -S partitionmanager")
 
     # -- running commands ----------------------------------------------------
-    def execute(self, user_cmds, root_cmds, aur_cmds, use_pkexec, title):
-        """user_cmds run directly, root_cmds via pkexec (or a sudo terminal),
-        aur_cmds always in a terminal (they need prompts)."""
-        log = LogWindow(self, title)
+    def execute(self, user_cmds, root_cmds, aur_cmds, title, plan=None):
+        """Run jobs inside the app. user_cmds run as you; root_cmds run together as one admin
+        script (the system password popup, via pkexec);
+        aur_cmds are AUR builds, which may ask questions. All output and prompts show up in the
+        job window, so no separate terminal is ever opened."""
+        track = wants_progress(user_cmds, root_cmds, aur_cmds, plan)
+        win = RunWindow(self, title, plan=plan, track=track)
 
         def emit(s):
-            self.jobs.put(lambda: log.write(s))
+            self.jobs.put(lambda: win.write(s))
+
+        def attach(send):
+            self.jobs.put(lambda: win.set_sender(send))
 
         def stream(cmd) -> int:
             emit("$ " + shlex.join(cmd) + "\n")
-            try:
-                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True, bufsize=1)
-            except OSError as exc:
-                emit(f"{exc}\n")
-                return 1
-            for line in p.stdout:
-                emit(line)
-            return p.wait()
+            return run_streaming(cmd, emit, attach)
 
         def work():
-            ok, used_terminal = True, False
+            ok = True
             for cmd in user_cmds:
                 ok &= stream(cmd) == 0
-            term_cmds = []
             if root_cmds:
-                if use_pkexec:
-                    for cmd in root_cmds:
-                        rc = stream(["pkexec", *cmd])
-                        if rc in (126, 127):
-                            emit("Authentication was cancelled or no polkit agent is running.\n"
-                                 "Try again with the password-popup option unticked.\n")
-                        elif rc != 0 and cmd[:2] == ["pacman", "-S"]:
-                            emit("\nIf you see 404 errors, your package list is out of date: "
-                                 "update the system first (sudo pacman -Syu).\n")
-                        ok &= rc == 0
-                else:
-                    term_cmds += ["sudo " + shlex.join(c) for c in root_cmds]
-            term_cmds += [shlex.join(c) for c in aur_cmds]
-            if term_cmds:
-                term = find_terminal()
-                if not term:
-                    emit("No terminal found. Set $TERMINAL or install kitty/foot/alacritty.\n")
-                    ok = False
-                else:
-                    script = "; ".join(term_cmds) + '; echo; read -rp "Finished. Press Enter to close… "'
-                    emit("Opened a terminal - follow the prompts there.\n")
-                    subprocess.run(term + [script])
-                    used_terminal = True
-            self.jobs.put(lambda: log.finish(ok, terminal=used_terminal and ok))
+                rc = stream([*PKEXEC, "bash", "-c", root_script(root_cmds)])
+                if rc == 126:
+                    emit("\nThe password popup was closed, so the administrator task didn’t run.\n")
+                elif rc == 127:
+                    emit("\n" + POLKIT_HELP + "\n")
+                    self.jobs.put(lambda: messagebox.showerror(APP_NAME, POLKIT_HELP))
+                elif rc != 0 and any(c[:2] == ["pacman", "-S"] for c in root_cmds):
+                    emit("\nIf you see 404 errors, your package list is out of date: "
+                         "update the system first (sudo pacman -Syu).\n")
+                ok &= rc == 0
+            for cmd in aur_cmds:
+                ok &= stream(cmd) == 0
+            if (ok and any(c[:2] == ["flatpak", "install"] for c in user_cmds + root_cmds)
+                    and not session_has_flatpak_dirs()):
+                emit("\nNote: this session doesn't include Flatpak's app folders, so the app "
+                     "won't show in your launcher until you log out and back in. You can start "
+                     "it now with Launch on the Installed tab.\n")
+            self.jobs.put(lambda: win.finish(ok))
             self.jobs.put(self.reload)
             self.jobs.put(lambda: self.refresh_storage() if self.mode == "storage" else None)
             self.jobs.put(lambda: self.refresh_downloads() if self.mode == "file" else None)

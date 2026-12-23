@@ -8,13 +8,15 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 *The Storage tab: reclaimable space, drive health and partition usage.*
 
-> **Status: beta (0.5.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
+> **Status: beta (0.7.x).** Developed on CachyOS (Arch-based, btrfs, NVMe, a Wayland compositor). Other Arch derivatives should work but are untested. The parsing and command-building logic has automated tests that run on fake data; the window itself has only been checked by hand on the author's machine. Bug reports are very welcome (see below).
 
 ## Features
 
 ### Installed
 - Lists your apps: pacman packages that have a launcher entry, Flatpaks, and AppImages installed through App Manager. Switch to **All packages** to see libraries too.
+- **Category chips** (Internet, Media, Games, Graphics, Office, Development, Education & Science, System & Utilities, Other) with a count on each, taken from the app's own launcher info.
 - Search, sort by any column, multi-select, details pane (description, size, install date, what depends on it).
+- **Launch** starts the selected app (also Enter on the list), which is handy right after installing something.
 - **Uninstall** shows a preview first, including the unneeded dependencies that will go with it. Packages are removed with `pacman -Rns`, so leftover config files go too.
 - Flatpak extras: optionally delete the app's data and remove unused runtimes. Uninstalling an AppImage deletes the file and its launcher entry.
 - Core system and desktop packages are protected and can't be removed from here.
@@ -33,7 +35,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 - Exact name matches come first; official repos rank above Flathub, and Flathub above the AUR. Already installed items show **Installed ✓**.
 - **Install…** shows a preview: dependencies and download size for repo packages, the source for Flatpaks.
-- **The AUR is off by default.** AUR packages are community-made scripts built on your PC. The Install button stays disabled until you've looked at **View PKGBUILD** and ticked "I looked at the script and I trust this package". Installs go through `paru` or `yay` in a terminal.
+- **The AUR is off by default.** AUR packages are community-made scripts built on your PC. The Install button stays disabled until you've looked at **View PKGBUILD** and ticked "I looked at the script and I trust this package". Installs go through `paru` or `yay`, running inside App Manager (it skips their built-in PKGBUILD pager, since you already reviewed the script here, but still asks you before installing).
 
 ### From file
 Install things you downloaded in a browser, with a safety check first. The tab lists installable files in your Downloads folder (or use **Choose a file…**), and you can also start it with `app-manager /path/to/file`.
@@ -74,12 +76,12 @@ Optional (the app tells you when one is missing):
 | `pacman-contrib` | Package cache cleanup (`paccache`) |
 | `fuse2` | Running AppImages |
 | `gnome-disk-utility` or `partitionmanager` | The Partition Manager button |
-| A polkit agent | The password popup (otherwise a terminal opens) |
+| A polkit agent | Any task that needs administrator rights |
 
 ## Install
 
 ```bash
-git clone https://github.com/Syncro24/App-Manager.git
+git clone https://github.com/Syncro24/app-manager.git
 cd app-manager
 python3 app_manager.py --install
 ```
@@ -105,6 +107,7 @@ Packagers: an Arch `PKGBUILD` is in `packaging/arch/`. It needs a tagged release
 | Ctrl+F | Jump to the search box |
 | Enter (in search) | Search for new apps |
 | Enter (on a result) | Install… |
+| Enter (on the app list) | Launch |
 | Delete (on the app list) | Uninstall… |
 | Esc (in search) | Clear the search |
 | F5 | Reload the installed list |
@@ -112,12 +115,19 @@ Packagers: an Arch `PKGBUILD` is in `packaging/arch/`. It needs a tagged release
 
 ## How admin rights work
 
-Removing and installing packages needs root. In the confirm dialog you choose how:
+Removing and installing packages needs root. Your system's password popup (polkit) asks for it; App Manager never takes your password itself. AUR builds may show the popup more than once.
 
-- **Password popup** (`pkexec`): needs a polkit agent running.
-- **Terminal with `sudo`**: used when the popup is unticked. The app finds your terminal from `$TERMINAL`, then kitty, foot, alacritty, wezterm, konsole, gnome-terminal, xfce4-terminal, xterm.
+### If the password popup doesn't appear
 
-Your choice is remembered. AUR builds always run in a terminal, because they need prompts.
+1. Run `pkexec true` in a terminal inside your desktop. If a password window appears, the popup works.
+2. If it doesn't, no polkit agent is running. On Hyprland: `sudo pacman -S hyprpolkitagent`, then `systemctl --user start hyprpolkitagent`.
+3. Add that start command to your compositor's autostart so it runs at every login.
+4. On other desktops, use your desktop's agent or `polkit-gnome`. Run only one agent.
+
+### Live progress
+Installs open a job window with an overall progress bar, speed and time left, and a list of every file and dependency with its own progress. Under **Show details** is the program's full output, and an input line for questions it might ask (yes/no). **Cancel** sends Ctrl+C to the running program.
+
+Progress is read from pacman's and Flatpak's own output. If a future version changes its format, the bars may stop moving, but the details view and the install itself keep working.
 
 ## Protected packages
 
@@ -136,19 +146,21 @@ To protect more packages (for example your desktop shell), add patterns to `~/.c
 | `~/.local/share/app-manager/app-manager.py` | The installed program |
 | `~/.local/bin/app-manager` | Command wrapper |
 | `~/.local/share/applications/app-manager.desktop` | Launcher entry |
-| `~/.config/app-manager/config.json` | Settings (`use_pkexec`, `include_aur`, `protected_extra`) |
+| `~/.config/app-manager/config.json` | Settings (`include_aur`, `protected_extra`, `hide_flatpak_banner`) |
 | `~/Applications/` | AppImages installed through App Manager |
 | `~/.local/share/applications/appimage-*.desktop` | Launcher entries for those AppImages |
 
 ## Troubleshooting
 
+- **Search or another screen seems stuck**: check `~/.cache/app-manager/error.log`, or run `app-manager` from a terminal, and include the output in a bug report.
 - **"Tkinter is missing"**: `sudo pacman -S tk`
-- **The password popup never appears**: no polkit agent is running. Untick "Ask for my password in a popup" in the dialog so it opens a terminal instead.
+- **The password popup never appears**: see "If the password popup doesn't appear" above.
 - **Install fails with 404 errors**: your package list is out of date. Run `sudo pacman -Syu`, then try again.
 - **"No AUR helper found"**: install `paru` or `yay`.
 - **Health check says no SMART data**: reading SMART needs root (use the popup or `sudo smartctl -a /dev/nvme0n1`), and many USB sticks don't support it.
 - **Package cache row says "needs pacman-contrib"**: `sudo pacman -S pacman-contrib`
 - **An AppImage won't start**: install `fuse2` (`sudo pacman -S fuse2`).
+- **A Flatpak app is installed but missing from my launcher**: Flatpak puts launcher entries in its own folders (`~/.local/share/flatpak/exports/share` and `/var/lib/flatpak/exports/share`). Your session only knows about them if they're in `XDG_DATA_DIRS`, and that is set when you log in. If Flatpak was installed or set up after you logged in, log out and back in once. Check with `echo $XDG_DATA_DIRS | tr ':' '\n' | grep flatpak`. App Manager shows a yellow notice when it detects this, and **Launch** works in the meantime.
 - **Disk numbers look slightly off on btrfs**: that's how btrfs reports usage; the app marks those figures as approximate.
 - **No icon in the launcher**: the entry uses the `system-software-install` icon from your icon theme; some themes don't include it.
 

@@ -1,6 +1,6 @@
-# Maintainer: Ran <https://github.com/Syncro24>
+# Maintainer: YOUR NAME <you@example.com>
 pkgname=app-manager
-pkgver=0.5.0
+pkgver=0.7.3
 pkgrel=1
 pkgdesc="Windows-style app and storage manager: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space"
 arch=('any')

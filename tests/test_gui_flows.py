@@ -18,9 +18,9 @@ def test_install_builds_the_right_commands(gui, monkeypatch):
     captured = {}
 
     class Dialog:
-        def __init__(self, parent, text, needs_root, pkexec, aur, view_cb, **kw):
+        def __init__(self, parent, text, needs_root, aur, view_cb, **kw):
             captured.update(text=text, aur=aur)
-            self.result = {"pkexec": True}
+            self.result = {}
 
     monkeypatch.setattr(mod, "InstallDialog", Dialog)
     monkeypatch.setattr(mod, "preview_repo_install",
@@ -32,10 +32,13 @@ def test_install_builds_the_right_commands(gui, monkeypatch):
     app.results = make_results()
     app.gtree.selection = lambda: list(app.results)
     app.install_selected()
-    user, root, aur, use_pkexec, title = app.executed[-1]
+    user, root, aur, title = app.executed[-1]
     assert root == [["pacman", "-S", "--needed", "--noconfirm", "--", "spotifyd"]]
     assert user == [["flatpak", "install", "--user", "-y", "--noninteractive", "flathub", "com.spotify.Client"]]
-    assert aur == [["paru", "-S", "--needed", "--", "spotify"]]
+    assert aur == [["paru", "-S", "--needed", "--sudo", "pkexec", "--sudoflags=--disable-internal-agent",
+                    "--skipreview", "--", "spotify"]]
+    assert app.plans[-1] == [{"name": "spotifyd", "key": "spotifyd-1.0", "size": 1000},
+                             {"name": "dep1", "key": "dep1-1", "size": 2000}]   # what the progress view will list
     assert "dep1" in captured["text"] and "Download:" in captured["text"]
 
     monkeypatch.setattr(mod, "aur_helper", lambda: None)            # no helper -> AUR installs refused
@@ -50,7 +53,6 @@ def test_cleanup_commands_and_safety(gui, monkeypatch, tmp_path):
     (mod.TRASH_DIR / "info").mkdir()
     monkeypatch.setattr(mod, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/" + name)
-    app.cfg["use_pkexec"] = True
     items = {i["id"]: i for i in [
         {"id": "pkgcache", "label": "Package cache", "size": 3 << 30, "action": "Clean", "safe": True},
         {"id": "orphans", "label": "Unused packages (2)", "size": 400 << 20, "action": "Review",
@@ -59,7 +61,7 @@ def test_cleanup_commands_and_safety(gui, monkeypatch, tmp_path):
         {"id": "trash", "label": "Trash", "size": 5, "action": "Empty", "safe": True},
         {"id": "flatpak", "label": "Flatpak", "size": None, "action": "Clean", "safe": True}]}
     app.reclaim_action(items["pkgcache"])
-    assert app.executed[-1][1] == [["paccache", "-rk2"]] and app.executed[-1][3] is True
+    assert app.executed[-1][1] == [["paccache", "-rk2"]]
     app.reclaim_action(items["journal"])
     assert app.executed[-1][1] == [["journalctl", "--vacuum-size=200M"]]
     app.reclaim_action(items["trash"])
@@ -67,7 +69,7 @@ def test_cleanup_commands_and_safety(gui, monkeypatch, tmp_path):
                                    ["find", str(mod.TRASH_DIR / "info"), "-mindepth", "1", "-delete"]]
     app.reclaim = list(items.values())
     app.clean_safe()                                   # never touches the "review" items
-    user, root, _aur, _pk, _title = app.executed[-1]
+    user, root, _aur, _title = app.executed[-1]
     assert ["paccache", "-rk2"] in root and ["journalctl", "--vacuum-size=200M"] in root
     assert not any("liba" in str(c) for c in user + root)
     app._delete_cache(["mozilla", "../etc", "chromium"])
@@ -106,7 +108,7 @@ def test_appimages_in_installed_tab_and_removal(gui, tmp_path):
     class Dialog:
         def __init__(self, parent, text, *a, **k):
             shown.append(text)
-            self.result = {"delete_data": False, "unused": False, "pkexec": False}
+            self.result = {"delete_data": False, "unused": False}
 
     mod.ConfirmDialog = Dialog
     app.wait_window = lambda dlg: None
@@ -120,13 +122,12 @@ def test_from_file_tab(gui, monkeypatch, tmp_path):
     dialogs = []
 
     class Dialog:
-        def __init__(self, parent, text, needs_root, pkexec, aur, view_cb, warn=None, ack_text=None):
+        def __init__(self, parent, text, needs_root, aur, view_cb, warn=None, ack_text=None):
             dialogs.append((needs_root, ack_text))
-            self.result = {"pkexec": True}
+            self.result = {}
 
     monkeypatch.setattr(mod, "InstallDialog", Dialog)
     app.wait_window = lambda dlg: None
-    app.cfg["use_pkexec"] = True
     rows = {
         "pkg": {"path": str(tmp_path / "p.pkg.tar.zst"), "name": "p.pkg.tar.zst", "kind": "pacman", "size": 1, "mtime": 0},
         "ref": {"path": str(tmp_path / "x.flatpakref"), "name": "x.flatpakref", "kind": "flatpakref", "size": 1, "mtime": 0},
@@ -182,3 +183,98 @@ def test_storage_and_results_render_without_errors(gui):
     assert app._safe_items() == []                      # nothing to clean -> the green button is disabled
     for mode in ("storage", "get", "file", "installed"):
         app.set_mode(mode)
+
+
+def app_row(ident, category, source="pacman", is_app=True):
+    return {"source": source, "id": ident, "installation": "", "name": ident, "is_app": is_app,
+            "category": category, "desktop_file": "", "version": "", "size": 1, "date": "",
+            "reason": "", "desc": "", "required_by": "None"}
+
+
+def test_category_chips_and_filter(gui):
+    mod, app = gui
+    app.rows = [app_row("firefox", "Internet"), app_row("discord", "Internet"),
+                app_row("vlc", "Media"), app_row("libx", "", is_app=False)]
+    app.view.set("Apps")
+    app.cat.set("All")
+    assert len(app.visible_rows()) == 3
+    app.cat.set("Internet")
+    assert {r["id"] for r in app.visible_rows()} == {"firefox", "discord"}
+    assert len(app.visible_rows(ignore_category=True)) == 3          # chip counts ignore the chosen chip
+    app.refresh_table()
+    app.cat.set("Games")                                             # no games installed: fall back to All
+    app.refresh_table()
+    assert app.cat.get() == "All"
+    app.view.set("All packages")
+    app.cat.set("Internet")
+    assert len(app.visible_rows()) == 4                              # categories only apply in the Apps view
+    app.refresh_table()
+    assert app._chips_shown is False
+    app.view.set("Apps")
+    app.refresh_table()
+    assert app._chips_shown is True
+
+
+def test_launch_button_and_flatpak_banner(gui, monkeypatch):
+    mod, app = gui
+    started = []
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/" + name)
+    row = app_row("org.example.App", "Games", source="flatpak")
+    app.by_iid = {"k": row}
+    app.tree.selection = lambda: ["k"]
+    app.launch_selected()
+    assert started == [["flatpak", "run", "org.example.App"]]
+    app.tree.selection = lambda: []
+    app.launch_selected()
+    assert len(started) == 1                                          # nothing selected: nothing starts
+
+    monkeypatch.setattr(mod, "session_has_flatpak_dirs", lambda env=None: False)
+    saved = []
+    monkeypatch.setattr(mod, "save_config", lambda cfg: saved.append(dict(cfg)))
+    app._update_banner()
+    assert app._banner_shown                                          # session can't see Flatpak apps: warn
+    app._dismiss_banner()
+    assert not app._banner_shown and saved[-1]["hide_flatpak_banner"] is True
+    monkeypatch.setattr(mod, "session_has_flatpak_dirs", lambda env=None: True)
+    app.cfg["hide_flatpak_banner"] = False
+    app._update_banner()
+    assert not app._banner_shown                                      # nothing to warn about
+
+
+def test_search_shows_each_source_and_survives_failures(gui, monkeypatch, tmp_path):
+    mod, app = gui
+    monkeypatch.setattr(mod, "CACHE_DIR", tmp_path)
+    calls = []
+
+    def slow(terms):
+        calls.append(terms)
+        raise mod.subprocess.TimeoutExpired("flatpak", 30)
+
+    monkeypatch.setattr(mod, "search_repos", lambda terms: [])
+    monkeypatch.setattr(mod, "search_flathub", slow)
+    app.q.set("spotify")
+    app.do_search()
+    app.do_search()                                   # still pending: not started twice
+    assert len(calls) == 1
+    app.jobs.put(lambda: 1 / 0)                       # a broken update queued after the results
+    later = []
+    app.jobs.put(lambda: later.append(True))
+    app._poll()
+    assert later and app.searching is None
+    assert app.raw_search[4] == ["Flathub timed out"] and app.raw_search[6] == []
+    assert "ZeroDivisionError" in (tmp_path / "app-manager" / "error.log").read_text()
+
+
+def test_removal_preview_uses_flags_pacman_accepts(gui, monkeypatch):
+    mod, app = gui
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        return type("R", (), {"returncode": 1, "stdout": "", "stderr": "stop here"})()
+
+    monkeypatch.setattr(mod, "run", fake_run)
+    app.confirm_and_remove(["tree"], [], [])
+    flags = seen[-1][1]
+    assert "p" in flags and "n" not in flags          # pacman rejects --nosave with --print
