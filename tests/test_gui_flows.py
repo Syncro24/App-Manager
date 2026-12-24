@@ -352,3 +352,9 @@ def test_update_one_touches_only_that_flatpak(gui):
     app.update_one({"source": "pacman", "installation": "", "id": "vim", "name": "Vim"})
     assert [e[:2] for e in app.executed] == [
         ([["flatpak", "update", "--user", "--noninteractive", "org.x.App"]], [])]
+
+
+def test_orphan_cleanup_never_cascades(gui):
+    mod, app = gui
+    app.run_uninstall(["libfoo"], [], {"unused": False, "delete_data": False}, cascade=False)
+    assert app.executed[-1][1] == [["pacman", "-Rn", "--noconfirm", "--", "libfoo"]]

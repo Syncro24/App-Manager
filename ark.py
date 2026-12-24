@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -756,7 +756,8 @@ def parse_journal_usage(text: str) -> int:
 def orphan_packages() -> tuple[list[str], int]:
     if not shutil.which("pacman"):
         return [], 0
-    names = run(["pacman", "-Qdtq"]).stdout.split()
+    # -Qdt: installed as a dependency, and no package requires it, even optionally
+    names = [n for n in run(["pacman", "-Qdtq"]).stdout.split() if not is_protected(n)]
     if not names:
         return [], 0
     qi = run(["pacman", "-Qi", *names])
@@ -2972,10 +2973,10 @@ class App(tk.Tk if tk else object):
         ais = [r for r in sel if r["source"] == "appimage"]
         self.confirm_and_remove(pac, fps, ais)
 
-    def confirm_and_remove(self, pac, fps, ais=()):
+    def confirm_and_remove(self, pac, fps, ais=(), cascade=True):
         targets, note = list(pac), ""
         if pac:
-            r = run(["pacman", "-Rsp", "--print-format", "%n", "--", *pac])
+            r = run(["pacman", "-Rsp" if cascade else "-Rp", "--print-format", "%n", "--", *pac])
             if r.returncode == 0:
                 targets = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
             elif "root" not in r.stderr.lower():
@@ -3017,12 +3018,13 @@ class App(tk.Tk if tk else object):
         self.wait_window(dlg)
         if dlg.result is None:
             return
-        self.run_uninstall(pac, fps, dlg.result, ais, targets if pac else ())
+        self.run_uninstall(pac, fps, dlg.result, ais, targets if pac else (), cascade)
 
-    def run_uninstall(self, pac, fps, opts, ais=(), targets=()):
+    def run_uninstall(self, pac, fps, opts, ais=(), targets=(), cascade=True):
         root_cmds, user_cmds, scopes = [], [], {}
         if pac:
-            root_cmds.append(["pacman", "-Rns", "--noconfirm", "--", *pac])
+            # orphan cleanup removes exactly what was scanned: no cascade into other dependencies
+            root_cmds.append(["pacman", "-Rns" if cascade else "-Rn", "--noconfirm", "--", *pac])
         for r in fps:
             scope, root = flatpak_scope(r["installation"])
             scopes[scope] = root
@@ -3629,7 +3631,7 @@ class App(tk.Tk if tk else object):
     def reclaim_action(self, it):
         iid = it["id"]
         if iid == "orphans":
-            self.confirm_and_remove(it["names"], [])
+            self.confirm_and_remove(it["names"], [], cascade=False)
         elif iid == "appcache":
             self.review_cache()
         elif iid in CLEAN_DESCRIPTIONS:
