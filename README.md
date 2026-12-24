@@ -23,7 +23,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 ### Get apps
 - **App icons** in the Installed, category and search lists, taken from the AppStream catalogs and your icon theme.
-- **Updates:** the landing page lists updates for your installed apps, or says up to date. **Update all** runs a full system upgrade plus Flatpak updates. AUR packages aren't checked.
+- **Updates:** the landing page lists updates for your installed apps, or says up to date. Flatpak apps can be updated one at a time. Repo apps are updated together with **Update system**, because Arch doesn't support partial upgrades. AUR packages aren't checked.
 - **Browse by category:** before you search, eight category cards open a list of every app in that category from A to Z, with a filter box. The list comes from the AppStream catalogs of your repos and Flathub. Apps your enabled repos don't have are left out.
 - Search official repos, Flathub and (optionally) the AUR in one place.
 - Every result shows where it comes from and how much to trust it:

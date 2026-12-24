@@ -345,3 +345,10 @@ def test_jxl_icons_are_converted_once_then_used(gui, monkeypatch, tmp_path):
     app.app_icon(row)
     app.convert_icons()
     assert converted == [str(icon)] and loaded[-1].endswith(".png")
+
+def test_update_one_touches_only_that_flatpak(gui):
+    mod, app = gui
+    app.update_one({"source": "flatpak", "installation": "user", "id": "org.x.App", "name": "X"})
+    app.update_one({"source": "pacman", "installation": "", "id": "vim", "name": "Vim"})
+    assert [e[:2] for e in app.executed] == [
+        ([["flatpak", "update", "--user", "--noninteractive", "org.x.App"]], [])]

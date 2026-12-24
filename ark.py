@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -2573,17 +2573,27 @@ class App(tk.Tk if tk else object):
         mine = [u for u in updates if (u["source"], u["id"]) in apps]
         line("Updates for your apps" + (f" ({len(mine)})" if mine else ""), 0)
         row = 1
-        for u in mine[:6]:
-            app = apps[(u["source"], u["id"])]
-            old = u["old"] or app["version"]
-            source = "Flathub / Flatpak" if u["source"] == "flatpak" else "Repo"
-            ttk.Label(self.recent, image=self.app_icon(app), compound="left",
-                      text=f"  {app['name']}   {old} → {u['new']}   · {source}").grid(
-                row=row, column=0, columnspan=3, sticky="w", padx=14, pady=4)
+        flat = [u for u in mine if u["source"] == "flatpak"]
+        repo = [u for u in mine if u["source"] == "pacman"]
+        for heading, group, limit in (("Flathub / Flatpak apps", flat, len(flat)),
+                                      ("Repo apps: updated together with the system", repo, 6)):
+            if not group:
+                continue
+            line(heading, row)
             row += 1
-        if len(mine) > 6:
-            line(f"and {len(mine) - 6} more apps", row)
-            row += 1
+            for u in group[:limit]:
+                app = apps[(u["source"], u["id"])]
+                ttk.Label(self.recent, image=self.app_icon(app), compound="left",
+                          text=f"  {app['name']}   {u['old'] or app['version']} → {u['new']}").grid(
+                    row=row, column=0, columnspan=2, sticky="w", padx=14, pady=4)
+                if u["source"] == "flatpak":
+                    ttk.Button(self.recent, text="Update",
+                               command=lambda a=app: self.update_one(a)).grid(
+                        row=row, column=2, sticky="e", padx=14, pady=4)
+                row += 1
+            if len(group) > limit:
+                line(f"and {len(group) - limit} more apps", row)
+                row += 1
         if len(updates) > len(mine):
             line(f"{len(updates) - len(mine)} system package or runtime updates", row)
             row += 1
@@ -2592,9 +2602,19 @@ class App(tk.Tk if tk else object):
         elif not updates:
             line("✓ Up to date (AUR packages aren’t checked)", row)
         if updates:
-            ttk.Button(self.recent, text="Update all", command=self.update_all).grid(
-                row=0, column=2, sticky="e", padx=14)
+            ttk.Button(self.recent, text=f"Update system ({len(updates)})",
+                       command=self.update_all).grid(
+                row=row + 1, column=0, sticky="w", padx=14, pady=8)
         self.convert_icons()
+
+    def update_one(self, app):
+        """Update a single Flatpak app. Repo packages are never updated one by one."""
+        if app["source"] != "flatpak":
+            return
+        scope = "--user" if app["installation"] == "user" else "--system"
+        cmd = ["flatpak", "update", scope, "--noninteractive", app["id"]]
+        user, root = ([cmd], []) if scope == "--user" else ([], [cmd])
+        self.execute(user, root, [], f"Updating {app['name']}…")
 
     def update_all(self):
         updates = (self.update_result or {}).get("updates", [])
