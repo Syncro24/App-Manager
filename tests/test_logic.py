@@ -423,3 +423,11 @@ def test_optional_users_ignores_packages_also_removed(am, monkeypatch):
     text = "Name : lib\nOptional For : other app\n\nName : app\nOptional For : None\n"
     monkeypatch.setattr(am, "run", lambda cmd, **kw: Out(text, 0))
     assert am.optional_users(["lib", "app"]) == ["⚠ lib is optional for: other. It may lose a feature."]
+
+
+def test_app_details_reads_one_app(am):
+    import io
+    xml = (b'<components><component><pkgname>x</pkgname><description><p>Hello</p><ul><li>One</li></ul></description>'
+           b'<screenshots><screenshot><image width="624">https://h/a.png</image></screenshot></screenshots></component></components>')
+    info = am.app_details(io.BytesIO(xml), "repo", "x")
+    assert info["text"] == "Hello\n\n\u2022 One" and info["shots"] == ["https://h/a.png"]

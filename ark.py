@@ -32,7 +32,9 @@ import codecs
 import configparser
 import fcntl
 import glob
+import base64
 import gzip
+import urllib.request
 import hashlib
 import json
 import os
@@ -61,7 +63,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1911,6 +1913,66 @@ def check_updates() -> dict:
     return {"updates": found, "errors": errors, "checked": time.time()}
 
 
+def app_details(stream, source: str, ident: str) -> dict | None:
+    """Long description, license and PNG screenshot links of one app in a catalog."""
+    parser = ET.iterparse(stream, events=("start", "end"))
+    _event, root = next(parser)
+    base = root.get("media_baseurl", "")
+    for event, el in parser:
+        if event != "end" or el.tag != "component":
+            continue
+        found = el.findtext("pkgname") if source == "repo" else el.findtext("id", "").removesuffix(".desktop")
+        if found != ident:
+            root.clear()
+            continue
+        paragraphs = []
+        desc = next((d for d in el.findall("description") if not d.attrib), None)
+        for node in desc if desc is not None else []:
+            if node.attrib:  # translation
+                continue
+            items = [node] if node.tag == "p" else [li for li in node if not li.attrib]
+            for item in items:
+                text = " ".join("".join(item.itertext()).split())
+                if text:
+                    paragraphs.append(text if node.tag == "p" else "• " + text)
+        shots = []
+        for shot in el.iter("screenshot"):
+            images = [i for i in shot.findall("image") if (i.text or "").strip().endswith(".png")]
+            images.sort(key=lambda i: abs(int(i.get("width") or 2000) - 624))
+            if images:
+                url = images[0].text.strip()
+                if not url.startswith("http") and base:
+                    url = base.rstrip("/") + "/" + url
+                if url.startswith("https://"):
+                    shots.append(url)
+        return {"text": "\n\n".join(paragraphs), "license": el.findtext("project_license", ""),
+                "shots": shots[:2]}
+    return None
+
+
+def find_details(source: str, ident: str) -> dict:
+    patterns = REPO_CATALOGS if source == "repo" else FLATHUB_CATALOGS
+    for pattern in patterns:
+        for path in glob.glob(os.path.expanduser(pattern)):
+            try:
+                with (gzip.open if path.endswith(".gz") else open)(path, "rb") as fh:
+                    found = app_details(fh, source, ident)
+                if found:
+                    return found
+            except (OSError, EOFError, ET.ParseError, StopIteration):
+                log_error(traceback.format_exc())
+    return {"text": "", "license": "", "shots": []}
+
+
+def fetch_image(url: str) -> bytes:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as reply:
+            data = reply.read(5 * 1024 ** 2)
+        return data if data.startswith(b"\x89PNG") else b""
+    except (OSError, ValueError):
+        return b""
+
+
 def parse_appstream(stream, source: str) -> list[dict]:
     """Desktop apps in an AppStream catalog. Read piece by piece: the files are large."""
     apps = []
@@ -2282,6 +2344,7 @@ class App(tk.Tk if tk else object):
         self.catalog, self.icon_paths, self.icon_images = None, {}, {}
         self.catalog_lock, self.catalog_requested = threading.Lock(), False
         self.icons_wanted, self.icons_tried, self.update_result = set(), set(), None
+        self.page, self.shot_images = None, []
         self.checking_updates = False
         self.by_iid: dict[str, dict] = {}
         self.sort_col, self.sort_rev = "name", False
@@ -2513,6 +2576,7 @@ class App(tk.Tk if tk else object):
         set_empty(self.gtree_empty, "Type a name above and press Enter to search.")
         self.gtree.column("#0", width=56, stretch=False)
         self.gtree.bind("<<TreeviewSelect>>", lambda _e: self.show_get_details())
+        self.gtree.bind("<Double-1>", lambda _e: self.open_page())
         self.gtree.bind("<Return>", lambda _e: self.install_selected())
 
         self.gdetails = make_textbox(self.gbody, height=6, state="disabled")
@@ -2656,7 +2720,81 @@ class App(tk.Tk if tk else object):
         self.g_status.set(r["name"])
         self.show_get_details()
 
+    def open_page(self):
+        picked = self.selected_results()
+        if len(picked) != 1:
+            return
+        r = picked[0]
+        self.close_page()
+        page = self.page = ttk.Frame(self.gbody.master)
+        self.gbody.pack_forget()
+        page.pack(fill="both", expand=True)
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", padx=14, pady=8)
+        ttk.Button(bar, text="‹ Back", command=self.close_page).pack(side="left")
+
+        def install():
+            self.close_page()
+            if r["source"] != "aur":  # AUR: back to the list for the PKGBUILD review
+                self.install_selected()
+
+        label = "Review to install" if r["source"] == "aur" else "Install…"
+        ttk.Button(bar, text="Installed ✓" if r.get("installed") else label, command=install,
+                   state="disabled" if r.get("installed") else "normal").pack(side="right")
+        view = make_textbox(page, height=20, state="normal")
+        view.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        view.tag_configure("title", font=("Sans", 18, "bold"))
+        view.tag_configure("soft", foreground=SOFT)
+        view.insert("end", r["name"] + "\n", "title")
+        view.insert("end", f"{r.get('desc', '')}\n\nSource: {r['source']}    Version: {r.get('version') or 'unknown'}\n\n", "soft")
+        view.insert("end", "Loading details…")
+        view.configure(state="disabled")
+
+        def work():
+            info = {"text": "", "license": "", "shots": []}
+            try:
+                if r["source"] != "aur":
+                    info = find_details(r["source"], r["id"])
+                images = [d for d in map(fetch_image, info["shots"]) if d]
+            except Exception:  # noqa: BLE001
+                log_error(traceback.format_exc())
+                images = []
+            self.jobs.put(lambda: self._fill_page(page, view, r, info, images))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fill_page(self, page, view, r, info, images):
+        if self.page is not page:  # closed, or another app was opened
+            return
+        view.configure(state="normal")
+        view.delete("end-1l", "end")
+        view.insert("end", "\n")
+        self.shot_images = []
+        for data in images:
+            try:
+                image = tk.PhotoImage(data=base64.b64encode(data))
+                factor = max(1, -(-image.width() // 620))
+                if factor > 1:
+                    image = image.subsample(factor)
+            except tk.TclError:
+                continue
+            self.shot_images.append(image)
+            view.image_create("end", image=image, padx=6, pady=6)
+        if not self.shot_images:
+            view.insert("end", "Screenshots aren’t available", "soft")
+        view.insert("end", "\n\nDescription\n\n" + (info["text"] or r.get("desc", "")))
+        if info["license"]:
+            view.insert("end", f"\n\nLicense: {info['license']}", "soft")
+        view.configure(state="disabled")
+
+    def close_page(self):
+        if self.page:
+            self.page.destroy()
+            self.page = None
+            self.gbody.pack(fill="both", expand=True)
+
     def show_categories(self):
+        self.close_page()
         self.search_token += 1  # ignore searches still running
         self.searching = self.raw_search = self.browse = None
         self.gtree.delete(*self.gtree.get_children())
@@ -2666,6 +2804,7 @@ class App(tk.Tk if tk else object):
         self.gcats.pack(fill="both", expand=True)
 
     def _show_list(self, category=None, filterable=True):
+        self.close_page()
         self.gcats.pack_forget()
         self.gbody.pack(fill="both", expand=True)
         if category:
