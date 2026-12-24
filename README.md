@@ -23,7 +23,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 
 ### Get apps
 - **App icons** in the Installed, category and search lists, taken from the AppStream catalogs and your icon theme.
-- **Recently updated:** the landing page shows six apps with the newest releases listed in the catalogs.
+- **Updates:** the landing page lists updates for your installed apps, or says up to date. **Update all** runs a full system upgrade plus Flatpak updates. AUR packages aren't checked.
 - **Browse by category:** before you search, eight category cards open a list of every app in that category from A to Z, with a filter box. The list comes from the AppStream catalogs of your repos and Flathub. Apps your enabled repos don't have are left out.
 - Search official repos, Flathub and (optionally) the AUR in one place.
 - Every result shows where it comes from and how much to trust it:
@@ -79,7 +79,7 @@ Optional (the app tells you when one is missing):
 | `librsvg` | Showing SVG app icons |
 | `smartmontools` | Drive health checks |
 | `udisks2` | Mount, unmount, eject |
-| `pacman-contrib` | Package cache cleanup (`paccache`) |
+| `pacman-contrib` | Update checks (`checkupdates`) and package cache cleanup (`paccache`) |
 | `fuse2` | Running AppImages |
 | `gnome-disk-utility` or `partitionmanager` | The Partition Manager button |
 | A polkit agent | Any task that needs administrator rights |

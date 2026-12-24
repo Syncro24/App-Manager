@@ -391,16 +391,6 @@ def test_parse_appstream_keeps_apps_and_skips_translations(am):
         ("org.x.App", "Right", "Internet", "org.x.app")]
 
 
-def test_recent_apps_are_installable_and_newest_first(am):
-    def app(name, released):
-        return {"key": name, "id": name, "source": "repo", "name": name, "desc": "",
-                "category": "Internet", "released": released}
-
-    apps = [app("old", 10), app("new", 20), app("missing", 30), app("future", 999), app("never", 0)]
-    info = {n: {"repo": "extra", "version": "1"} for n in ("old", "new", "future", "never")}
-    assert [r["id"] for r in am.recent_results(apps, info, set(), now=100)] == ["new", "old"]
-
-
 def test_icons_are_found_including_svg_and_other_themes(am, monkeypatch, tmp_path):
     monkeypatch.setattr(am, "ICON_ROOTS", (str(tmp_path),))
     monkeypatch.setattr(am, "PIXMAP_DIR", str(tmp_path / "pixmaps"))
@@ -412,3 +402,18 @@ def test_icons_are_found_including_svg_and_other_themes(am, monkeypatch, tmp_pat
     assert am.find_icon_file("files").endswith("files.svg")
     assert am.find_icon_file("term").endswith("term.png")
     assert am.find_icon_file("nothing") == ""
+
+def test_check_updates_reads_both_sources(am, monkeypatch):
+    out = {"checkupdates": Out("vlc 1-1 -> 2-1\n", 0), "flatpak": Out("org.x.App\t3.0\n", 0)}
+    monkeypatch.setattr(am.shutil, "which", lambda n: n)
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: out[cmd[0]])
+    assert [u["id"] for u in am.check_updates()["updates"]] == ["vlc", "org.x.App"]
+    out["checkupdates"], out["flatpak"] = Out("", 2), Out("", 0)
+    assert am.check_updates()["updates"] == [] and am.check_updates()["errors"] == []
+    out["checkupdates"] = Out("", 1)
+    assert am.check_updates()["errors"]
+
+
+class Out:
+    def __init__(self, stdout, rc):
+        self.stdout, self.returncode, self.stderr = stdout, rc, ""

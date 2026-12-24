@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.13.2"
+VERSION = "0.14.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -1069,7 +1069,7 @@ STAGE_TEXT = {"retrieving packages": "Downloading…", "processing package chang
               "synchronizing package databases": "Updating package lists…"}
 PROMPT_RE = re.compile(r"(?i)(\[[yn]/[yn]\]|\([yn]/[yn]\)|password[^\n]*:|passphrase[^\n]*:)\s*$")
 SECRET_RE = re.compile(r"(?i)(password|passphrase)[^\n]*:\s*$")
-INSTALL_PREFIXES = (["pacman", "-S"], ["pacman", "-U"], ["flatpak", "install"])
+INSTALL_PREFIXES = (["pacman", "-Syu"], ["flatpak", "update"], ["pacman", "-S"], ["pacman", "-U"], ["flatpak", "install"])
 AUR_SKIP_REVIEW = {"paru": ["--skipreview"],
                    "yay": ["--answerclean", "None", "--answerdiff", "None", "--answeredit", "None"]}
 
@@ -1862,24 +1862,40 @@ def release_time(component) -> int:
     return newest
 
 
-def recent_results(apps: list[dict], repo_info: dict, installed: set[str], limit: int = 6,
-                   now: float | None = None) -> list[dict]:
-    """The installable apps with the newest releases, newest first."""
-    now = time.time() if now is None else now
-    out: list[dict] = []
-    seen: set[str] = set()
-    ordered = sorted(apps, key=lambda a: (-a.get("released", 0), a["source"] != "repo"))
-    for a in ordered:
-        released = a.get("released", 0)
-        if not 0 < released <= now or a["key"] in seen:
-            continue
-        found = category_results(a["category"], [a], repo_info, installed)
-        if found:
-            seen.add(a["key"])
-            out.append({**found[0], "released": released})
-            if len(out) == limit:
-                break
-    return out
+def check_updates() -> dict:
+    """Pending updates without root and without touching the system package database."""
+    found, errors = [], []
+
+    def ask(source, cmd, none_codes):
+        try:
+            r = run(cmd, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(str(exc))
+            return
+        if r.returncode not in none_codes:
+            errors.append(r.stderr.strip() or f"{cmd[0]} failed")
+            return
+        for line in r.stdout.splitlines():
+            if source == "pacman":  # name old -> new
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] == "->":
+                    found.append({"source": source, "id": parts[0], "old": parts[1], "new": parts[3]})
+            else:  # application id, new version
+                parts = line.split("\t")
+                if parts[0] and parts[0] != "Application ID":
+                    found.append({"source": source, "id": parts[0], "old": "",
+                                  "new": parts[1] if len(parts) > 1 else ""})
+
+    if shutil.which("pacman"):
+        if shutil.which("checkupdates"):
+            ask("pacman", ["checkupdates", "--nocolor"], (0, 2))  # 2 means nothing to update
+        else:
+            errors.append("Install pacman-contrib to check repo updates")
+    if shutil.which("flatpak"):
+        ask("flatpak", ["flatpak", "remote-ls", "--updates", "--columns=application,version"], (0,))
+    if not (shutil.which("pacman") or shutil.which("flatpak")):
+        errors.append("Neither pacman nor flatpak was found")
+    return {"updates": found, "errors": errors, "checked": time.time()}
 
 
 def parse_appstream(stream, source: str) -> list[dict]:
@@ -2252,7 +2268,8 @@ class App(tk.Tk if tk else object):
         self.rows: list[dict] = []
         self.catalog, self.icon_paths, self.icon_images = None, {}, {}
         self.catalog_lock, self.catalog_requested = threading.Lock(), False
-        self.icons_wanted, self.icons_tried, self.recent_rows = set(), set(), []
+        self.icons_wanted, self.icons_tried, self.update_result = set(), set(), None
+        self.checking_updates = False
         self.by_iid: dict[str, dict] = {}
         self.sort_col, self.sort_rev = "name", False
         self.jobs: queue.Queue = queue.Queue()
@@ -2517,22 +2534,81 @@ class App(tk.Tk if tk else object):
         for column in range(3):
             self.recent.grid_columnconfigure(column, weight=1, uniform="recent")
 
-    def _render_recent(self, rows):
-        self.recent_rows = rows
+    def check_updates(self):
+        if self.checking_updates:
+            return
+        self.checking_updates = True
+        self._render_updates(None)
+
+        def work():
+            try:
+                result = check_updates()
+            except Exception as exc:  # noqa: BLE001
+                log_error(traceback.format_exc())
+                result = {"updates": [], "errors": [str(exc)], "checked": time.time()}
+
+            def done():
+                self.checking_updates = False
+                self._render_updates(result)
+
+            self.jobs.put(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render_updates(self, result):
+        self.update_result = result
         for child in list(self.recent.winfo_children()):
             child.destroy()
-        if not rows:
+
+        def line(text, row):
+            ttk.Label(self.recent, text=text).grid(
+                row=row, column=0, columnspan=3, sticky="w", padx=14, pady=4)
+
+        if result is None:
+            line("Updates for your apps", 0)
+            line("Checking…", 1)
             return
-        ttk.Label(self.recent, text="Recently updated").grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=14, pady=8)
-        for i, r in enumerate(rows):
-            name = r["name"] if len(r["name"]) <= 24 else r["name"][:23] + "…"
-            ttk.Button(self.recent, style="Card.TButton", image=self.app_icon(r), compound="left",
-                       text=f"  {name}\n  Updated {rel_time(r['released'])}",
-                       command=lambda r=r: self.open_app(r)
-                       ).grid(row=1 + i // 3, column=i % 3, sticky="ew",
-                              padx=(14 if i % 3 == 0 else 8, 14 if i % 3 == 2 else 0), pady=(0, 8))
+        updates, errors = result["updates"], result["errors"]
+        apps = {(r["source"], r["id"]): r for r in self.rows if r["is_app"]}
+        mine = [u for u in updates if (u["source"], u["id"]) in apps]
+        line("Updates for your apps" + (f" ({len(mine)})" if mine else ""), 0)
+        row = 1
+        for u in mine[:6]:
+            app = apps[(u["source"], u["id"])]
+            old = u["old"] or app["version"]
+            source = "Flathub / Flatpak" if u["source"] == "flatpak" else "Repo"
+            ttk.Label(self.recent, image=self.app_icon(app), compound="left",
+                      text=f"  {app['name']}   {old} → {u['new']}   · {source}").grid(
+                row=row, column=0, columnspan=3, sticky="w", padx=14, pady=4)
+            row += 1
+        if len(mine) > 6:
+            line(f"and {len(mine) - 6} more apps", row)
+            row += 1
+        if len(updates) > len(mine):
+            line(f"{len(updates) - len(mine)} system package or runtime updates", row)
+            row += 1
+        if errors:
+            line("Couldn’t check for updates: " + errors[0][:90] + " (F5 retries)", row)
+        elif not updates:
+            line("✓ Up to date (AUR packages aren’t checked)", row)
+        if updates:
+            ttk.Button(self.recent, text="Update all", command=self.update_all).grid(
+                row=0, column=2, sticky="e", padx=14)
         self.convert_icons()
+
+    def update_all(self):
+        updates = (self.update_result or {}).get("updates", [])
+        if not updates or not messagebox.askyesno(
+                APP_NAME, f"Update everything ({len(updates)} items)?\n\n"
+                          "Repo packages are updated with a full system upgrade."):
+            return
+        user, root = [], []
+        if any(u["source"] == "pacman" for u in updates):
+            root.append(["pacman", "-Syu", "--noconfirm"])
+        if any(u["source"] == "flatpak" for u in updates):
+            user.append(["flatpak", "update", "--user", "--noninteractive"])
+            root.append(["flatpak", "update", "--system", "--noninteractive"])
+        self.execute(user, root, [], "Updating…")
 
     def open_app(self, r):
         """Show one app on its own, selected and ready to install."""
@@ -2627,6 +2703,7 @@ class App(tk.Tk if tk else object):
     # -- installed: data -----------------------------------------------------
     def reload(self):
         self.status.set("Loading…")
+        self.check_updates()
 
         def work():
             try:
@@ -2642,6 +2719,8 @@ class App(tk.Tk if tk else object):
     def _loaded(self, rows):
         self.rows = rows
         self.refresh_table()
+        if self.update_result:
+            self._render_updates(self.update_result)
         self.request_catalog()
         self.update_sidebar_disk()
         self._update_banner()
@@ -2667,22 +2746,13 @@ class App(tk.Tk if tk else object):
 
         def work():
             try:
-                apps = self.get_catalog()[0]
-                info = {}
-                if shutil.which("pacman"):
-                    info = parse_pacman_sl(run(["pacman", "-Sl"], timeout=SEARCH_TIMEOUT).stdout)
+                self.get_catalog()
             except Exception:  # noqa: BLE001
                 log_error(traceback.format_exc())
                 return
 
-            try:
-                recent = recent_results(apps, info, self.installed_ids())
-            except Exception:  # noqa: BLE001
-                log_error(traceback.format_exc())
-                recent = []
-
             def done():
-                self._render_recent(recent)
+                self._render_updates(self.update_result)
                 self.refresh_table()
                 if self.raw_search or self.browse:
                     self.show_results()
@@ -2731,7 +2801,7 @@ class App(tk.Tk if tk else object):
         for tree, rows in ((self.tree, self.by_iid), (self.gtree, self.results)):
             for iid, r in list(rows.items()):
                 tree.item(iid, image=self.app_icon(r))
-        self._render_recent(self.recent_rows)
+        self._render_updates(self.update_result)
 
     def installed_ids(self) -> set[str]:
         return {r["id"] for r in self.rows}

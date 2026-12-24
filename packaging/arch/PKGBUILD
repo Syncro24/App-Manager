@@ -1,6 +1,6 @@
 # Maintainer: YOUR NAME <you@example.com>
 pkgname=ark-manager
-pkgver=0.13.2
+pkgver=0.14.0
 pkgrel=1
 pkgdesc="Windows-style app and storage manager: uninstall apps, install from repos, Flathub and the AUR, check drive health, clean up space"
 arch=('any')
