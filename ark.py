@@ -61,7 +61,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -751,6 +751,18 @@ def parse_journal_usage(text: str) -> int:
         return 0
     power = "KMGT".index(m.group(2)) + 1 if m.group(2) else 0
     return int(float(m.group(1)) * 1024 ** power)
+
+
+def optional_users(targets: list[str]) -> list[str]:
+    """Warnings for packages being removed that a kept package uses optionally."""
+    if not targets:
+        return []
+    out = []
+    for f in parse_pacman_qi(run(["pacman", "-Qi", "--", *targets]).stdout):
+        users = [u for u in f.get("Optional For", "None").split() if u != "None" and u not in targets]
+        if users:
+            out.append(f"⚠ {f['Name']} is optional for: {', '.join(users)}. It may lose a feature.")
+    return out
 
 
 def orphan_packages() -> tuple[list[str], int]:
@@ -2320,6 +2332,8 @@ class App(tk.Tk if tk else object):
                  font=("Sans", 9)).pack(fill="x")
         self.side_bar = UsageBar(disk, 0.0, height=6)
         self.side_bar.pack(fill="x", pady=(4, 0))
+        tk.Label(disk, text=f"ark v{VERSION}", bg=PANEL, fg=MUTED, anchor="w",
+                 font=("Sans", 9)).pack(fill="x", pady=(8, 0))
         body = self.body = ttk.Frame(self)
         self.job = None
         body.pack(side="left", fill="both", expand=True)
@@ -3002,6 +3016,7 @@ class App(tk.Tk if tk else object):
                 lines += [f"      {t}" for t in extra]
             if note:
                 lines.append(note)
+            lines += optional_users(targets)
         if fps:
             if lines:
                 lines.append("")

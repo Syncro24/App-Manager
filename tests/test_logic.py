@@ -417,3 +417,9 @@ def test_check_updates_reads_both_sources(am, monkeypatch):
 class Out:
     def __init__(self, stdout, rc):
         self.stdout, self.returncode, self.stderr = stdout, rc, ""
+
+
+def test_optional_users_ignores_packages_also_removed(am, monkeypatch):
+    text = "Name : lib\nOptional For : other app\n\nName : app\nOptional For : None\n"
+    monkeypatch.setattr(am, "run", lambda cmd, **kw: Out(text, 0))
+    assert am.optional_users(["lib", "app"]) == ["⚠ lib is optional for: other. It may lose a feature."]

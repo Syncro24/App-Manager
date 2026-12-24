@@ -17,7 +17,7 @@ It's a single-file Python/Tk program with no third-party dependencies. It instal
 - **Category chips** (Internet, Media, Games, Graphics, Office, Development, Education & Science, System & Utilities, Other) with a count on each, taken from the app's own launcher info.
 - Search, sort by any column, multi-select, details pane (description, size, install date, what depends on it).
 - **Launch** starts the selected app (also Enter on the list), which is handy right after installing something.
-- **Uninstall** shows a preview first, including the unneeded dependencies that will go with it. Packages are removed with `pacman -Rns`, so leftover config files go too.
+- **Uninstall** shows a preview first, including the unneeded dependencies that will go with it, and warns if another app uses one of them optionally. Packages are removed with `pacman -Rns`, so leftover config files go too.
 - Flatpak extras: optionally delete the app's data and remove unused runtimes. Uninstalling an AppImage deletes the file and its launcher entry.
 - Core system and desktop packages are protected and can't be removed from here.
 
