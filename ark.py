@@ -1653,7 +1653,8 @@ class JobPanel(tk.Frame if tk else object):
         row = ttk.Frame(self.log_frame)
         row.pack(fill="x")
         self.hint_var = tk.StringVar(value="If the program asks something, answer here:")
-        tk.Label(row, textvariable=self.hint_var, bg=BG, fg=MUTED, anchor="w").pack(side="top", fill="x")
+        self.hint_label = tk.Label(row, textvariable=self.hint_var, bg=BG, fg=MUTED, anchor="w")
+        self.hint_label.pack(side="top", fill="x")
         self.mask_var = tk.BooleanVar(value=False)
         self.input_var = tk.StringVar(value="")
         self.entry = ttk.Entry(row, textvariable=self.input_var)
@@ -1667,6 +1668,7 @@ class JobPanel(tk.Frame if tk else object):
         self.btn_no.pack(side="left", padx=(8, 0), pady=(4, 0))
         self.close_btn.state(["disabled"])
         self.set_sender(None)
+        self._toggle_details()  # open from the start, so a question is never hidden
         apply_cursors(self)
 
     # -- input line ----------------------------------------------------------
@@ -1730,6 +1732,7 @@ class JobPanel(tk.Frame if tk else object):
         secret = bool(SECRET_RE.search(self._cur))
         self.hint_var.set("The program is asking for your password:" if secret
                           else "The program is asking you a question:")
+        self.hint_label.configure(fg=C_AUR, font=("Sans", 11, "bold"))  # make it stand out
         self.mask_var.set(secret)
         self._apply_mask()
         if not self._details:
@@ -1784,6 +1787,7 @@ class JobPanel(tk.Frame if tk else object):
                     side="right", padx=(0, 8))
         elif not ok and not self._details:
             self._toggle_details()
+        self.hint_label.configure(fg=MUTED, font=("Sans", 10))
         self.hint_var.set("Finished.")
         self.close_btn.state(["!disabled"])
 
