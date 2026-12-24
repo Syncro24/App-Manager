@@ -358,3 +358,8 @@ def test_orphan_cleanup_never_cascades(gui):
     mod, app = gui
     app.run_uninstall(["libfoo"], [], {"unused": False, "delete_data": False}, cascade=False)
     assert app.executed[-1][1] == [["pacman", "-Rn", "--noconfirm", "--", "libfoo"]]
+
+
+def test_problem_popup_builds(gui):
+    mod, app = gui
+    mod.show_problem(app, "What", "Todo", "Detail")

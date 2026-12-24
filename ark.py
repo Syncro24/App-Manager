@@ -7,7 +7,7 @@
 """
 ark - a small "Apps & features" style manager for Linux desktops.
 
-  Installed tab : your apps (pacman packages with a launcher entry + Flatpaks),
+  My apps page : your apps (pacman packages with a launcher entry + Flatpaks),
                   search, sort, multi-select, details, uninstall with a preview.
   Get apps tab  : search official repos, Flathub and (optionally) the AUR, see where
                   each result comes from and how trustworthy it is, preview, install.
@@ -63,7 +63,7 @@ except ImportError:  # allow --help / --install without Tk
     tk = ttk = messagebox = filedialog = None
 
 APP_NAME = "ark"
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ark-manager"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -767,6 +767,18 @@ def optional_users(targets: list[str]) -> list[str]:
     return out
 
 
+def blocked_message(targets, rows, error: str) -> str:
+    """Say in plain words why a package can't be removed."""
+    for r in rows:
+        needed = r.get("required_by", "None")
+        if r.get("id") in targets and needed not in ("None", ""):
+            others = [n for n in needed.split() if n not in targets]
+            if others:
+                return (f"{r['name']} can’t be removed.\n\nAnother part of your system needs it: "
+                        f"{', '.join(others)}.\n\nNothing was changed.")
+    return ("This can’t be removed. Nothing was changed.\n\nDetails: " + error) if error else "This can’t be removed. Nothing was changed."
+
+
 def orphan_packages() -> tuple[list[str], int]:
     if not shutil.which("pacman"):
         return [], 0
@@ -1455,6 +1467,36 @@ def make_textbox(parent, **kw):
                 highlightthickness=0, font=("Sans", 10))
     opts.update(kw)
     return tk.Text(parent, **opts)
+
+
+def show_problem(parent, what: str, todo: str = "", detail: str = ""):
+    """One plain layout for every problem: what happened, what to do, details to copy."""
+    win = tk.Toplevel(parent)
+    win.title(APP_NAME)
+    win.configure(bg=BG)
+    win.transient(parent)
+    for text, color in ((what, FG), (todo, SOFT)):
+        if text:
+            tk.Label(win, text=text, bg=BG, fg=color, wraplength=440, justify="left",
+                     anchor="w").pack(fill="x", padx=18, pady=(14, 0))
+    if detail:
+        box = make_textbox(win, height=7, width=60)
+        box.insert("end", detail)
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True, padx=18, pady=(12, 0))
+    full = "\n\n".join(t for t in (what, todo, detail) if t)
+
+    def copy():
+        parent.clipboard_clear()
+        parent.clipboard_append(full)
+        button.configure(text="Copied ✓")
+
+    bar = ttk.Frame(win)
+    bar.pack(fill="x", padx=18, pady=14)
+    ttk.Button(bar, text="OK", command=win.destroy).pack(side="right")
+    button = ttk.Button(bar, text="Copy", command=copy)
+    button.pack(side="right", padx=(0, 8))
+    win.bind("<Escape>", lambda _e: win.destroy())
 
 
 class ConfirmDialog(tk.Toplevel if tk else object):
@@ -2383,8 +2425,8 @@ class App(tk.Tk if tk else object):
         tk.Label(side, text="ark", bg=PANEL, fg=FG, font=("Sans", 12, "bold"),
                  anchor="w").pack(fill="x", padx=16, pady=(18, 12))
         self.tab_btns = {}
-        for key, label in (("installed", "Installed"), ("get", "Get apps"), ("file", "From file"),
-                           ("storage", "Storage")):
+        for key, label in (("installed", "My apps"), ("get", "Find apps"), ("file", "Install a file"),
+                           ("storage", "Free up space")):
             b = ttk.Button(side, text=label, command=lambda k=key: self.set_mode(k))
             b.pack(fill="x", padx=8, pady=2)
             self.tab_btns[key] = b
@@ -2421,7 +2463,7 @@ class App(tk.Tk if tk else object):
                  text="Flatpak apps may not show in your launcher yet. This session doesn't "
                       "include Flatpak's app folders (XDG_DATA_DIRS), which usually just means "
                       "you need to log out and back in once. Until then, start them with "
-                      "Launch on the Installed tab.").pack(side="left", fill="x", expand=True,
+                      "Launch on the My apps page.").pack(side="left", fill="x", expand=True,
                                                            padx=14, pady=10)
         ttk.Button(self.banner, text="Dismiss", command=self._dismiss_banner).pack(
             side="right", padx=14)
@@ -2466,7 +2508,7 @@ class App(tk.Tk if tk else object):
         return self.search_entry if self.mode == "installed" else self.get_entry
 
     def _build_installed(self, p):
-        page_header(p, "Installed", "Apps on this computer")
+        page_header(p, "My apps", "Apps on this computer")
         top = ttk.Frame(p)
         top.pack(fill="x", padx=14, pady=(10, 8))
         self.search = tk.StringVar()
@@ -2523,7 +2565,7 @@ class App(tk.Tk if tk else object):
         self.btn_launch.state(["disabled"])
 
     def _build_get(self, p):
-        page_header(p, "Get apps", "Find and install apps")
+        page_header(p, "Find apps", "Search, or pick a category")
         top = ttk.Frame(p)
         top.pack(fill="x", padx=14, pady=(10, 8))
         self.q = tk.StringVar()
@@ -3075,7 +3117,7 @@ class App(tk.Tk if tk else object):
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         except OSError as exc:
-            messagebox.showerror(APP_NAME, f"Couldn't start it: {exc}")
+            show_problem(self, "This app couldn’t be started.", "Try reinstalling it, or copy the details and search for them.", str(exc))
             return
         self.status.set(f"Starting {sel[0]['name']}…")
 
@@ -3104,7 +3146,7 @@ class App(tk.Tk if tk else object):
                 t.insert("end", f"   ·   Installed: {r['date']}   ·   {r['reason']}")
                 if r["required_by"] not in ("None", ""):
                     t.insert("end", f"\nRequired by: {r['required_by']}  "
-                                    "(pacman will refuse to remove it)")
+                                    "(so it can’t be removed)")
                 if is_protected(r["id"]):
                     t.insert("end", "\nProtected: this app can't be removed from here.")
             elif r["source"] == "appimage":
@@ -3133,16 +3175,13 @@ class App(tk.Tk if tk else object):
             if r.returncode == 0:
                 targets = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
             elif "root" not in r.stderr.lower():
-                messagebox.showerror(
-                    APP_NAME, "pacman won't remove this:\n\n" + (r.stderr.strip() or r.stdout.strip()))
+                show_problem(self, blocked_message(pac, self.rows, ""), "", r.stderr.strip() or r.stdout.strip())
                 return
             else:
                 note = "\n(Couldn't preview dependencies without root.)"
         bad = [t for t in targets if is_protected(t)]
         if bad:
-            messagebox.showwarning(
-                APP_NAME, "This would remove protected system/desktop packages:\n\n  "
-                + "\n  ".join(bad) + "\n\nNothing was changed. Use a terminal if you really mean it.")
+            show_problem(self, "Your computer needs these to work, so they can’t be removed here.", "Nothing was changed.", "\n".join(bad))
             return
 
         lines = []
@@ -3376,9 +3415,7 @@ class App(tk.Tk if tk else object):
         if aur:
             helper = aur_helper()
             if not helper:
-                messagebox.showerror(
-                    APP_NAME, "Installing from the AUR needs a helper such as paru or yay, "
-                              "and none was found.\n\nOn CachyOS: sudo pacman -S paru")
+                show_problem(self, "An extra tool is needed to install community (AUR) apps.", "On CachyOS, run the command below in a terminal, then try again.", "sudo pacman -S paru")
                 return
 
         lines, needs_root, plan = [], False, []
@@ -3386,7 +3423,7 @@ class App(tk.Tk if tk else object):
             names = [r["id"] for r in repo]
             ok, entries, err = preview_repo_install(names)
             if not ok and "root" not in err.lower():
-                messagebox.showerror(APP_NAME, "pacman can't install this:\n\n" + err)
+                show_problem(self, "This can’t be installed right now.", "Update your system, then try again.", err)
                 return
             needs_root = True
             lines.append("Packages from repositories (pacman):")
@@ -3439,7 +3476,7 @@ class App(tk.Tk if tk else object):
 
     # -- from file -----------------------------------------------------------
     def _build_file(self, p):
-        page_header(p, "From file", "Install something you downloaded")
+        page_header(p, "Install a file", "Install something you downloaded")
         top = ttk.Frame(p)
         top.pack(fill="x", padx=14, pady=(10, 8))
         ttk.Button(top, text="Choose a file…", style="Accent.TButton",
@@ -3527,7 +3564,7 @@ class App(tk.Tk if tk else object):
 
     def open_file(self, path):
         if not os.path.isfile(path):
-            messagebox.showerror(APP_NAME, f"That file doesn't exist:\n{path}")
+            show_problem(self, "That file can’t be found.", "Check that it wasn’t moved or deleted.", path)
             return
         row = file_row(path)
         self.file_extra = [r for r in self.file_extra if r["path"] != path] + [row]
@@ -3602,7 +3639,7 @@ class App(tk.Tk if tk else object):
         if kind == "appimage":
             lines = [f"AppImage: {r['name']}",
                      f"It will be moved to {APPIMAGE_DIR} and get a launcher entry.",
-                     "It will show up in the Installed tab so you can uninstall it later."]
+                     "It will show up in the My apps page so you can uninstall it later."]
             warn = "AppImages aren’t sandboxed. They run with the same access as you."
             needs_root = False
         elif kind == "pacman":
@@ -3642,18 +3679,18 @@ class App(tk.Tk if tk else object):
 
     def _appimage_failed(self, msg):
         self.f_status.set("")
-        messagebox.showerror(APP_NAME, msg)
+        show_problem(self, "The app couldn’t be installed.", "Copy the details if you want to search for them.", msg)
 
     def _appimage_done(self, name, dest):
         messagebox.showinfo(
             APP_NAME, f"{name} is installed.\n\nFind it in your launcher (it can take a moment "
-                      f"to appear), or in the Installed tab.\nFile: {dest}")
+                      f"to appear), or in the My apps page.\nFile: {dest}")
         self.reload()
         self.refresh_downloads()
 
     # -- storage -------------------------------------------------------------
     def _build_storage(self, p):
-        page_header(p, "Storage", "Drives and disk space")
+        page_header(p, "Free up space", "Drives and disk space")
         self.sscroll = ScrollFrame(p)
         self.sscroll.pack(fill="both", expand=True, padx=14, pady=(10, 0))
         body = self.sscroll.inner
@@ -3928,7 +3965,7 @@ class App(tk.Tk if tk else object):
 
     # -- storage: actions ----------------------------------------------------
     def _job_failed(self, out):
-        messagebox.showerror(APP_NAME, out or "That didn't work.")
+        show_problem(self, "That didn’t work.", "Close anything using the drive, then try again.", out)
         self.refresh_storage()
 
     def _job_ok(self, msg):
@@ -3953,7 +3990,7 @@ class App(tk.Tk if tk else object):
 
     def unmount(self, p):
         if any(is_system_mount(m) for m in p["mounts"]):
-            messagebox.showwarning(APP_NAME, "That's a system mount and can't be unmounted here.")
+            show_problem(self, "Your system is using this part of the drive, so it can’t be unmounted.")
             return
         self._udisks_job([["unmount", "-b", p["path"]]], f"Unmounted {p['name']}.")
 
@@ -3966,7 +4003,7 @@ class App(tk.Tk if tk else object):
             return
         mounted = [p for p in d["partitions"] if p["mounts"]]
         if any(is_system_mount(m) for p in mounted for m in p["mounts"]):
-            messagebox.showwarning(APP_NAME, "That drive holds a system mount.")
+            show_problem(self, "Your system is using this drive, so it can’t be ejected.")
             return
         if not messagebox.askyesno(APP_NAME, f"Safely eject {d['model']}?"):
             return
@@ -4040,7 +4077,7 @@ class App(tk.Tk if tk else object):
                     emit("\nThe password popup was closed, so the administrator task didn’t run.\n")
                 elif rc == 127:
                     emit("\n" + POLKIT_HELP + "\n")
-                    self.jobs.put(lambda: messagebox.showerror(APP_NAME, POLKIT_HELP))
+                    self.jobs.put(lambda: show_problem(self, "The password window didn’t appear, so nothing was changed.", "Follow the steps below.", POLKIT_HELP))
                 elif rc != 0 and any(c[:2] == ["pacman", "-S"] for c in root_cmds):
                     emit("\nIf you see 404 errors, your package list is out of date: "
                          "update the system first (sudo pacman -Syu).\n")
@@ -4051,7 +4088,7 @@ class App(tk.Tk if tk else object):
                     and not session_has_flatpak_dirs()):
                 emit("\nNote: this session doesn't include Flatpak's app folders, so the app "
                      "won't show in your launcher until you log out and back in. You can start "
-                     "it now with Launch on the Installed tab.\n")
+                     "it now with Launch on the My apps page.\n")
             if note and not aur_cmds:
                 win.retry = lambda: self.execute(user_cmds, root_cmds, aur_cmds, title, plan)
                 self.jobs.put(lambda: win.finish(ok, note=note))
